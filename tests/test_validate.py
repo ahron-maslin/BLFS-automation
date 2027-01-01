@@ -112,6 +112,58 @@ class TestHashes:
                     'e41d8cd98f00b204e9800998ecf8427e'])}
         assert 'excess-hashes' in issue_codes(validate_database(db), ERROR)
 
+    def test_a_download_without_a_sum_is_informational(self):
+        db = {'A-1.0': entry(
+            'A-1.0',
+            urls=['https://x.invalid/a.tar.gz', 'https://x.invalid/a.patch'],
+            hashes=['d41d8cd98f00b204e9800998ecf8427e', None])}
+        issues = [i for i in validate_database(db) if i.code == 'unverified-url']
+        assert [i.severity for i in issues] == [INFO]
+        assert 'a.patch' in issues[0].message
+        assert 'a.tar.gz' not in issues[0].message
+
+    def test_external_packages_need_no_sum(self):
+        db = {'A': entry('A', urls=['https://x.invalid/'], hashes=[None],
+                         pkg_type='external')}
+        assert 'unverified-url' not in issue_codes(validate_database(db))
+
+    def test_a_sum_on_a_book_patch_is_a_warning(self):
+        # The book never gives one, so it was shifted from another download.
+        patch = 'https://www.linuxfromscratch.org/patches/blfs/12.4/a-1.patch'
+        db = {'A-1.0': entry('A-1.0', urls=[patch],
+                             hashes=['d41d8cd98f00b204e9800998ecf8427e'])}
+        assert 'hash-on-patch' in issue_codes(validate_database(db), WARNING)
+        db['A-1.0']['hashes'] = [None]
+        assert 'hash-on-patch' not in issue_codes(validate_database(db))
+
+
+class TestCoverage:
+    def book(self, size, **missing):
+        """Builds a book in which every tenth package has kernel configuration."""
+        fields = {'urls': ['https://x.invalid/a.tar.gz'], 'commands': ['make'],
+                  'hashes': ['d41d8cd98f00b204e9800998ecf8427e'], **missing}
+        return {f'P-{n}': entry(f'P-{n}', **{
+            'kconf': ['General setup --->'] if n % 10 == 0 else [], **fields})
+            for n in range(size)}
+
+    def test_a_healthy_book_passes(self):
+        assert summarise(validate_database(self.book(100)))[ERROR] == 0
+
+    @pytest.mark.parametrize('field,empty,key', [
+        ('urls', [], 'url'), ('commands', [], 'commands'),
+        ('hashes', [None], 'hashes'), ('kconf', [], 'kconf')])
+    def test_a_field_missing_throughout_a_book_is_an_error(self, field, empty, key):
+        # BLFS 12.0 changed the kernel configuration markup, and the scraper
+        # dropped it from 42 packages without any finding.
+        issues = validate_database(self.book(100, **{field: empty}))
+        assert [key in i.message for i in issues
+                if i.code == 'field-rarely-set'] == [True]
+        assert 'field-rarely-set' in issue_codes(issues, ERROR)
+
+    def test_an_excerpt_is_not_judged(self):
+        assert 'field-rarely-set' not in issue_codes(
+            validate_database(self.book(99, commands=[])))
+
 
 class TestUrls:
     def test_blfs_package_with_no_url_is_a_warning(self):
