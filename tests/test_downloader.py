@@ -626,3 +626,8 @@ def test_missing_content_length_is_tolerated(dest):
 
     assert result.ok
     assert seen[-1] is None
+
+
+def test_does_not_pose_as_a_browser():
+    """SourceForge answers 403 to a browser User-Agent without a browser."""
+    assert 'User-Agent' not in Downloader().headers

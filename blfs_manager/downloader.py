@@ -23,8 +23,6 @@ from dataclasses import dataclass
 import requests
 from termcolor import colored
 
-from .define import HEADERS
-
 # (connect, read) - a stalled mirror must not hang a 100-package build queue.
 DEFAULT_TIMEOUT = (10.0, 60.0)
 DEFAULT_CHUNK_SIZE = 256 * 1024
@@ -181,7 +179,7 @@ class Downloader:
         self.chunk_size = chunk_size
         self.resume = resume
         self.verify_tls = verify_tls
-        self.headers = dict(headers) if headers else dict(HEADERS)
+        self.headers = dict(headers or {})
         # Archives must arrive as the bytes the checksum was taken of.
         self.headers.setdefault('Accept-Encoding', 'identity')
         self.progress = progress

@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup as bs4
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
-from .define import DEFAULT_BASE_URL, HEADERS, DbTypes
+from .define import DEFAULT_BASE_URL, DbTypes
 from . import paths
 
 INDEX_PAGE = 'longindex.html'
@@ -99,7 +99,7 @@ def url_get(url, headers=None, timeout=30):
     session.mount('https://', HTTPAdapter(max_retries=retries))
 
     with session as s:
-        response = s.get(url.rstrip(), headers=headers or HEADERS, timeout=timeout)
+        response = s.get(url.rstrip(), headers=headers, timeout=timeout)
         response.raise_for_status()
 
     return response
