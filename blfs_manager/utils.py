@@ -9,7 +9,7 @@ import requests
 from termcolor import colored
 
 
-from .bootstrapper import bootstrap
+from .bootstrapper import BookError, bootstrap
 from . import paths
 
 
@@ -38,7 +38,7 @@ def load_db(book, refresh=False):
         paths.ensure_writable(db_path.parent)
         try:
             bootstrap(book.url, db_path)
-        except requests.RequestException as exc:
+        except (requests.RequestException, BookError) as exc:
             response = getattr(exc, 'response', None)
             if response is not None and response.status_code == 404:
                 raise SystemExit(

@@ -20,6 +20,8 @@ from tests.conftest import entry
 
 TARBALL = 'https://example.invalid/pkg-1.0.tar.xz'
 MIRROR = 'https://mirror.invalid/pkg-1.0.tar.xz'
+EXTRA_ARCHIVES = ['https://example.org/ed-1.19.tar.lz', 'https://example.org/words.xz',
+                  'https://example.org/font.pcf.gz', 'https://example.org/box.jar']
 PATCH = 'https://www.linuxfromscratch.org/patches/blfs/11.3/pkg-1.0-fix-1.patch'
 MD5 = '0123456789abcdef0123456789abcdef'
 
@@ -143,3 +145,9 @@ def test_every_package_in_the_queue_is_fetched(fake_downloader):
     }
     Commands(db, []).download_deps(['a', 'b'])
     assert fake_downloader.filenames == ['a-1.tar.gz', 'b-1.tar.gz']
+
+
+def test_every_archive_type_the_book_uses_is_downloaded():
+    database = {'pkg-1.0': entry('pkg-1.0', urls=EXTRA_ARCHIVES)}
+    targets = Commands(database, [])._download_targets('pkg-1.0')
+    assert [urls[0] for _, urls, _ in targets] == EXTRA_ARCHIVES

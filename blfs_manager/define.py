@@ -9,7 +9,7 @@ HEADERS = {
 EXCEPTIONS = ['Xorg Libraries', 'Xorg Applications',
               'Xorg Fonts', 'Xorg Legacy']
 
-EXTENSIONS = ['.bz2', '.tar.xz', '.zip', '.tar.gz', '.patch', '.tgz']
+EXTENSIONS = ['.bz2', '.xz', '.gz', '.lz', '.zip', '.tgz', '.jar', '.patch']
 
 _LEGACY_PATHS = {
     'ROOT_PATH': lambda: paths.PACKAGE_DIR.parent,

@@ -7,6 +7,7 @@ import requests
 
 from blfs_manager import paths, utils
 from blfs_manager.book import Book
+from blfs_manager.bootstrapper import BookError
 
 
 @pytest.fixture
@@ -78,7 +79,8 @@ def test_unpublished_edition_names_the_edition(layout, monkeypatch):
         utils.load_db(Book.parse('19.7'))
 
 
-@pytest.mark.parametrize('error', [requests.ConnectionError('offline'), http_error(500)])
+@pytest.mark.parametrize('error', [
+    requests.ConnectionError('offline'), http_error(500), BookError('no index')])
 def test_failed_refresh_keeps_the_existing_database(layout, scrapes, monkeypatch, error):
     edition = Book.parse('12.4')
     utils.load_db(edition)

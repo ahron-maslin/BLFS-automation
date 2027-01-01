@@ -91,7 +91,6 @@ def test_build_order_never_repeats_a_package(book, action):
 # list_deps() and is asserted here for every known cycle instead.
 KNOWN_CYCLES = [
     ('Cups-2.4.2', 'cups-filters-1.28.16'),
-    ('Shadow-4.13', 'Linux-PAM-1.5.2'),
     ('GDM-43.0', 'gnome-shell-43.3'),
     ('Phonon-4.11.1', 'Phonon-backend-gstreamer-4.10.0'),
     ('libnotify-0.8.1', 'xfce4-notifyd-0.8.1'),
