@@ -61,6 +61,33 @@ def test_unset_carries_over(shell, tmp_path, monkeypatch):
     assert output(shell, tmp_path, 'echo "[$CC]"') == '[]\n'
 
 
+def test_book_subshell_stops_at_the_first_error(shell, tmp_path):
+    """The book runs `bash -e`, a loop, then `exit`, as separate commands.
+
+    Run literally, `bash -e` would wait for input on the user's terminal.
+    """
+    assert shell.run('as_root() { "$@"; }; export -f as_root; KEEP=1') == 0
+    assert shell.run('bash -e') == 0
+    assert shell.run('for i in 1 2; do as_root echo $i >> out; false; done') != 0
+    assert (tmp_path / 'out').read_text() == '1\n'
+
+
+def test_leaving_a_book_subshell_restores_the_outer_shell(shell, tmp_path):
+    assert shell.run('mkdir sub; VALUE=outer') == 0
+    assert shell.run('bash -e') == 0
+    assert shell.run('cd sub; VALUE=inner') == 0
+    assert output(shell, tmp_path, 'pwd; echo $VALUE') == f'{tmp_path}/sub\ninner\n'
+    assert shell.run('exit') == 0
+    assert output(shell, tmp_path, 'pwd; echo $VALUE; false; true') == \
+        f'{tmp_path}\nouter\n'
+
+
+def test_exit_outside_a_subshell_is_harmless(shell, tmp_path):
+    assert shell.run('mkdir sub && cd sub') == 0
+    assert shell.run('exit') == 0
+    assert output(shell, tmp_path, 'pwd') == f'{tmp_path}/sub\n'
+
+
 def test_exec_keeps_the_previous_state(shell, tmp_path):
     assert shell.run('mkdir build && cd build && VALUE=x') == 0
     assert shell.run('exec true') == 0

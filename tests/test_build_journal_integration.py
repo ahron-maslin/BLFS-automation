@@ -27,8 +27,10 @@ def journal(tmp_path):
 @pytest.fixture
 def db():
     return {
-        'A-1.0': entry('A-1.0', required=['B-1.0'], commands=['make']),
-        'B-1.0': entry('B-1.0', commands=['make']),
+        'A-1.0': entry('A-1.0', required=['B-1.0'], commands=['make'],
+                       urls=['https://example.invalid/A-1.0.tar.xz']),
+        'B-1.0': entry('B-1.0', commands=['make'],
+                       urls=['https://example.invalid/B-1.0.tar.xz']),
     }
 
 
@@ -38,6 +40,7 @@ def stub_successful_build(monkeypatch):
     monkeypatch.setattr(Commands, '_run_install_commands',
                         lambda self, pkg, source_tree: 1)
     monkeypatch.setattr(Commands, 'download_deps', lambda self, dlist: [])
+    monkeypatch.setattr(Commands, '_missing_sources', lambda self, pkg: [])
     monkeypatch.setattr(Commands, 'write_installed_log', lambda self: None)
     monkeypatch.setattr(
         'blfs_manager.commands.rmtree', lambda path, ignore_errors=False: None)

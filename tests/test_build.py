@@ -212,6 +212,28 @@ class TestSkipping:
         assert (out / 'runs').read_text() == 'x\n'
         assert load_installed_log() == ['pkg-1.0']
 
+    @pytest.mark.parametrize('urls', [
+        [], ['https://download.kde.org/stable/frameworks/5.103'],
+        ['https://xcb.freedesktop.org/dist/'],
+        ['https://example.invalid/list.html', 'https://example.invalid/a.patch']])
+    def test_a_page_without_an_archive_is_a_manual_install(
+            self, cache, out, answer, caplog, urls):
+        """Collections such as KDE Frameworks, under whatever name."""
+        name = 'Building KDE Frameworks 5 (KF5)'
+        db = {
+            'top-1.0': package(cache, 'top-1.0', [f'touch {out}/top'],
+                               required=[name]),
+            name: entry(name, urls=urls, commands=['bash -e', f'touch {out}/kf5']),
+        }
+        caplog.set_level('INFO')
+        action = build(db, 'top-1.0')
+        assert (out / 'top').exists() and not (out / 'kf5').exists()
+        assert action.journal.history()[0].outcome == 'completed'
+        assert action.journal.history()[0].skipped == [name]
+        assert f'Skipping "{name}"' in caplog.text
+        assert 'manual install' in caplog.text
+        assert load_installed_log() == ['top-1.0']
+
     def test_manual_packages_do_not_stop_the_queue(self, cache, out, answer):
         db = {
             'top-1.0': package(
@@ -398,16 +420,6 @@ class TestSourceLayouts:
         cwd, files = self._build(cache, out, 'docbk31.zip')
         assert cwd == str(cache / 'docbk31')
         assert files == ['docbook.cat', 'docbook.dtd']
-
-    def test_package_without_sources_builds_in_an_empty_directory(
-            self, cache, out, answer):
-        """e.g. 'Introduction to Xorg-7', which only writes configuration."""
-        db = {'Intro': entry('Intro', commands=[
-            'export XORG_PREFIX=/usr', f'echo $XORG_PREFIX > {out}/prefix; ls -A'])}
-        action = build(db, 'Intro')
-        assert action.installed == ['Intro']
-        assert (out / 'prefix').read_text() == '/usr\n'
-        assert list(cache.glob('*/')) == []
 
     @pytest.mark.parametrize('damage', ['traversal', 'truncated', 'garbage'])
     def test_an_unusable_archive_fails_the_package(

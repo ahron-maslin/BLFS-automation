@@ -1,7 +1,6 @@
 import logging
 import os
 import platform
-import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from shutil import rmtree
@@ -362,6 +361,8 @@ class Commands(object):
             return 'not in the database - manual install'
         if self.database[pkg][DbTypes.TYPE] != 'BLFS':
             return 'not a BLFS package - manual install'
+        if self._source_archive(pkg) is None:
+            return 'no single source archive - manual install'
         if not self.database[pkg][DbTypes.COMMANDS]:
             return 'no build commands recorded - manual install'
         return None
@@ -434,28 +435,21 @@ class Commands(object):
         return True
 
     def _prepare_source(self, pkg):
-        """Creates the directory a package is built in.
+        """Unpacks the source archive of a package.
 
         Args:
             pkg (str): The name of the package to build.
 
         Returns:
-            pathlib.Path: The unpacked source archive, or an empty directory
-                for a book page that has commands but nothing to download.
+            pathlib.Path: The directory to build in.
 
         Raises:
             BadArchiveError: If the archive cannot be unpacked.
-            OSError: If the directory cannot be created.
+            OSError: If the source cache cannot be used.
 
         """
         sources = self._sources_dir()
-        archive = self._source_archive(pkg)
-        if archive is None:
-            tree = sources / re.sub(r'[^\w.+-]+', '_', pkg)
-            rmtree(tree, ignore_errors=True)
-            tree.mkdir()
-            return tree
-        return extract_archive(sources / archive, sources)
+        return extract_archive(sources / self._source_archive(pkg), sources)
 
     def _run_install_commands(self, pkg, source_tree):
         """Prompts for and runs each build command for pkg.
@@ -541,13 +535,16 @@ class Commands(object):
         failed = []
         with Downloader() as fetcher:
             for pkg in dlist:
-                if pkg in EXCEPTIONS:
-                    logging.info(f'"{pkg}" package must be installed manually.')
-                    continue
                 if pkg not in self.database:
                     logging.warning(colored(
                         f'"{pkg}" is referenced as a dependency but is not in the '
                         f'database - install it manually.', "yellow"))
+                    continue
+
+                if pkg in EXCEPTIONS or (
+                        self.database[pkg][DbTypes.TYPE] == 'BLFS'
+                        and self._source_archive(pkg) is None):
+                    logging.info(f'"{pkg}" package must be installed manually.')
                     continue
 
                 self.check_pkg_status(pkg)
@@ -586,9 +583,10 @@ class Commands(object):
 
         The database stores a flat URL list mixing archives, patches, mirrors
         and the odd web page. URLs sharing a basename are mirrors of one file.
-        MD5 sums are a separate list in the order the book gives them, which
-        has none for patches; only when there is one for every URL do the two
-        lists line up.
+        Each URL has an entry in the list of MD5 sums, null where the book
+        gives none. Older databases left those out, which made the list
+        shorter: there the sums belong to the archives in order, because the
+        book has none for patches.
 
         Args:
             pkg (str): The package whose URLs are being grouped.
@@ -600,18 +598,18 @@ class Commands(object):
         urls = self.database[pkg][DbTypes.URL]
         hashes = self.database[pkg][DbTypes.HASHES]
 
+        aligned = len(hashes) == len(urls)
         files = {}
         for index, url in enumerate(urls):
             filename = os.path.basename(unquote(urlsplit(url).path))
             if not self._is_source_file(pkg, filename):
                 continue
-            if filename not in files:
-                files[filename] = SourceFile(
-                    filename,
-                    md5=hashes[index] if len(hashes) == len(urls) else None)
-            files[filename].mirrors.append(url)
+            source = files.setdefault(filename, SourceFile(filename))
+            source.mirrors.append(url)
+            if aligned and source.md5 is None:
+                source.md5 = hashes[index]
 
-        if len(hashes) != len(urls):
+        if not aligned:
             hashed = (source for source in files.values() if not source.is_patch)
             for source, md5 in zip(hashed, hashes):
                 source.md5 = md5
@@ -652,19 +650,26 @@ class Commands(object):
     def _source_archive(self, pkg):
         """Picks the archive a package is built from.
 
+        The book always lists it first. Pages that start with a directory
+        listing, or have no download at all, describe a collection of packages
+        or a piece of configuration.
+
         Args:
             pkg (str): The package name.
 
         Returns:
-            str: The first archive in book order, or the one built for this
-                machine where the book offers several. None if there is none.
+            str: The first file, or the archive built for this machine where
+                the book offers several. None if the page has no archive.
 
         """
-        archives = [source.filename for source in self._source_files(pkg)
-                    if not source.is_patch]
+        files = self._source_files(pkg)
+        urls = self.database[pkg][DbTypes.URL]
+        if not files or files[0].is_patch or files[0].mirrors[0] != urls[0]:
+            return None
         machine = platform.machine()
-        return next((name for name in archives if machine and machine in name),
-                    archives[0] if archives else None)
+        return next((source.filename for source in files
+                     if machine and machine in source.filename),
+                    files[0].filename)
 
     def _missing_sources(self, pkg):
         """Lists the files a package cannot be built without that are absent.

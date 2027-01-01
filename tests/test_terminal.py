@@ -10,9 +10,11 @@ import json
 import os
 import pty
 import readline
+import select
 import subprocess
 import sys
 import termios
+import time
 from pathlib import Path
 
 import pytest
@@ -67,13 +69,21 @@ def terminal(tmp_path):
         os.close(controller)
 
 
-def read_until(controller, text):
+def read_until(controller, text, nudge=b''):
+    """Reads output until text appears, sending nudge whenever it goes quiet."""
     seen = ''
+    deadline = time.monotonic() + 60
     while text not in seen:
+        if time.monotonic() > deadline:
+            pytest.fail(f'{text!r} did not appear in time in:\n{seen}')
+        os.write(controller, nudge)
+        if not select.select([controller], [], [], 2)[0]:
+            continue
         try:
             data = os.read(controller, 4096)
         except OSError:
             data = b''
+        nudge = b'' if data else nudge
         if not data:
             pytest.fail(f'{text!r} never appeared in:\n{seen}')
         seen += data.decode(errors='replace')
@@ -99,8 +109,9 @@ def test_ctrl_c_then_resume(terminal, tmp_path, moment):
         read_until(controller, 'q (quit)>')
         os.write(controller, b'y\n')
         read_until(controller, '\nready')
-    os.write(controller, b'\x03')
-    read_until(controller, '--resume')
+    # Python misses a signal that lands just before readline starts waiting,
+    # so a single Ctrl+C sent the instant the prompt appears is not enough.
+    read_until(controller, '--resume', nudge=b'\x03')
     assert process.wait(timeout=10) == 1
     assert not (paths.sources_dir() / 'pkg-1.0').exists()
 

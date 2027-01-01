@@ -118,6 +118,20 @@ def test_files_the_commands_use_are_downloaded_whatever_their_extension(
     assert fake_downloader.filenames == ['pkg-1.0.tar.xz', 'vncserver']
 
 
+def test_a_hash_slot_without_a_sum_is_not_taken_from_a_neighbour(fake_downloader):
+    docs = 'https://example.invalid/pkg-docs-1.0.tar.xz'
+    db = {'pkg': entry('pkg', urls=[TARBALL, docs], hashes=[None, 'f' * 32])}
+    Commands(db, []).download_deps(['pkg'])
+    assert fake_downloader.hashes == {
+        'pkg-1.0.tar.xz': None, 'pkg-docs-1.0.tar.xz': 'f' * 32}
+
+
+def test_a_mirror_with_a_sum_fills_in_for_one_without(fake_downloader):
+    db = {'pkg': entry('pkg', urls=[TARBALL, MIRROR], hashes=[None, MD5])}
+    Commands(db, []).download_deps(['pkg'])
+    assert fake_downloader.hashes == {'pkg-1.0.tar.xz': MD5}
+
+
 def test_query_and_escapes_are_not_part_of_the_filename(fake_downloader):
     db = {'pkg': entry(
         'pkg', urls=['https://example.invalid/gtk%2B-1.0.tar.xz?download=1'],
@@ -156,9 +170,9 @@ def test_checksum_error_does_not_stop_the_other_downloads(monkeypatch, caplog):
     fetcher = FakeDownloader(error=ChecksumError('does not match'))
     monkeypatch.setattr(commands_module, 'Downloader', lambda *a, **kw: fetcher)
     db = {'pkg': entry('pkg', urls=[TARBALL], hashes=[MD5]),
-          'other': entry('other', urls=[PATCH])}
+          'other': entry('other', urls=['https://example.invalid/other.tgz'])}
     failed = Commands(db, []).download_deps(['pkg', 'other'])
-    assert failed == ['pkg-1.0.tar.xz', 'pkg-1.0-fix-1.patch']
+    assert failed == ['pkg-1.0.tar.xz', 'other.tgz']
     assert 'does not match' in caplog.text
 
 
@@ -192,6 +206,16 @@ def test_book_section_is_skipped_not_downloaded(fake_downloader):
     db = {'Xorg Libraries': entry('Xorg Libraries', urls=[TARBALL], hashes=[])}
     Commands(db, []).download_deps(['Xorg Libraries'])
     assert fake_downloader.calls == []
+
+
+def test_collection_page_is_skipped_not_downloaded(fake_downloader, caplog):
+    caplog.set_level('INFO')
+    db = {'XCB Utilities': entry(
+        'XCB Utilities', urls=['https://xcb.freedesktop.org/dist/', PATCH],
+        hashes=[None, None])}
+    assert Commands(db, []).download_deps(['XCB Utilities']) == []
+    assert fake_downloader.calls == []
+    assert '"XCB Utilities" package must be installed manually' in caplog.text
 
 
 def test_unknown_package_does_not_crash(fake_downloader):

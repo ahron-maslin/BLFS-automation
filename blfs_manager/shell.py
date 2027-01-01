@@ -5,10 +5,16 @@ terminal, so a `cd`, an `export` or a function definition has to reach the
 commands that follow. blfs-pm prompts between commands and runs each in a
 process of its own, so the shell state is saved when a command ends and
 restored before the next one starts.
+
+Where a package is a collection of smaller ones the book says to run `bash -e`,
+then a loop, then `exit`, so that the loop stops at the first error without
+closing the reader's terminal. Run literally, the first of these would sit and
+wait for input; BuildShell tracks the nested shell itself instead.
 """
 
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -37,6 +43,8 @@ class BuildShell:
         self._scratch = tempfile.mkdtemp(prefix='blfs-pm-shell-')
         self._state = os.path.join(self._scratch, 'state')
         self._cwd = os.path.join(self._scratch, 'cwd')
+        # (directory, saved state or None) of each shell `bash -e` was run in
+        self._outer = []
 
     def __enter__(self):
         return self
@@ -65,6 +73,13 @@ class BuildShell:
 
         """
         logging.info(colored(f'Running {command}', 'green'))
+        if re.fullmatch(r'\s*bash\s+-e\s*', command):
+            self._enter_subshell()
+            return 0
+        if command.strip() == 'exit':
+            self._leave_subshell()
+            return 0
+
         # The saved state includes the exported variables. Inheriting them from
         # this process as well would undo an `unset`.
         env = ({'PATH': os.environ.get('PATH', os.defpath)}
@@ -85,6 +100,34 @@ class BuildShell:
         self._adopt_state()
         return 0
 
+    def _enter_subshell(self):
+        """Starts a nested shell that stops a command at its first error.
+
+        Returns:
+            None
+
+        """
+        state = None
+        if os.path.exists(self._state):
+            state = f'{self._state}.{len(self._outer)}'
+            shutil.copyfile(self._state, state)
+        self._outer.append((self.directory, state))
+
+    def _leave_subshell(self):
+        """Returns to the shell the current nested one was started from.
+
+        Returns:
+            None
+
+        """
+        if not self._outer:
+            return
+        self.directory, state = self._outer.pop()
+        if state is not None:
+            os.replace(state, self._state)
+        elif os.path.exists(self._state):
+            os.remove(self._state)
+
     def _script(self, command):
         """Wraps a command so that it starts in, and saves, the shell state.
 
@@ -98,13 +141,14 @@ class BuildShell:
         state, new_state, new_cwd = (
             shlex.quote(path) for path in
             (self._state, f'{self._state}.new', f'{self._cwd}.new'))
-        save = (f'{{ declare -p; declare -f; declare -F; umask -p; }} > {new_state}; '
+        save = (f'set +e; {{ declare -p; declare -f; declare -F; umask -p; }} > {new_state}; '
                 f'pwd > {new_cwd}')
         # Restoring complains about bash's own read-only variables. An EXIT
         # trap still saves the state when the command calls `exit`, and `eval`
         # keeps a syntax error in the command from taking the wrapper with it.
         return (f'if [ -e {state} ]; then . {state}; hash -r; fi >/dev/null 2>&1\n'
                 f'trap {shlex.quote(save)} EXIT\n'
+                f'{"set -e" if self._outer else ""}\n'
                 f'eval {shlex.quote(command)}\n')
 
     def _adopt_state(self):
