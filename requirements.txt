@@ -1,8 +1,11 @@
 beautifulsoup4>=4.15.0
-certifi>=2026.7.22
+certifi>=2026.11.20
 charset-normalizer>=3.5.3
 idna>=3.20
 requests>=2.34.2
-soupsieve>=2.9.2
+# soupsieve 3+ needs Python 3.11.5 (possessive regex quantifiers are broken
+# before that); BLFS 11.3 ships 3.11.2, so keep a 2.x line for it.
+soupsieve>=4.1.6; python_full_version >= "3.11.5"
+soupsieve>=2.10,<3; python_full_version < "3.11.5"
 termcolor>=3.3.0
 urllib3>=2.8.1
