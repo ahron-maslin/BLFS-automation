@@ -56,6 +56,8 @@ def terminal(tmp_path):
         process = subprocess.Popen(
             [sys.executable, '-c', DRIVER, str(tmp_path / 'db.json'), mode],
             stdin=child, stdout=child, stderr=child, cwd=ROOT,
+            # CI sets no TERM, and readline then scrolls the prompt off a line.
+            env={**os.environ, 'TERM': 'xterm'},
             start_new_session=True, preexec_fn=take_terminal)
         os.close(child)
         started.append((process, controller))
