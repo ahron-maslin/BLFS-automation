@@ -206,6 +206,27 @@ class TestSkipping:
         assert (out / 'top').exists()
         assert 'dep-1.0.tar.gz' not in caplog.text
 
+    @pytest.mark.parametrize('resume', [False, True])
+    def test_force_rebuilds_only_the_requested_package(
+            self, cache, out, answer, resume):
+        db = {'dep-1.0': package(cache, 'dep-1.0', [f'echo dep >> {out}/log']),
+              'top-1.0': package(cache, 'top-1.0', [f'echo top >> {out}/log'],
+                                 required=['dep-1.0'])}
+        installed = ['dep-1.0', 'top-1.0']
+        action = Commands(db, installed)
+        if resume:
+            action.journal.start_queue('top-1.0', ['dep-1.0', 'top-1.0'])
+            action.journal.abort_queue(reason='interrupted')
+        action.build_pkg('top-1.0', force=True, resume=resume)
+        assert (out / 'log').read_text() == 'top\n'
+
+    def test_force_still_builds_missing_dependencies(self, cache, out, answer):
+        db = {'dep-1.0': package(cache, 'dep-1.0', [f'echo dep >> {out}/log']),
+              'top-1.0': package(cache, 'top-1.0', [f'echo top >> {out}/log'],
+                                 required=['dep-1.0'])}
+        build(db, 'top-1.0', installed=['top-1.0'], force=True)
+        assert (out / 'log').read_text() == 'dep\ntop\n'
+
     def test_force_rebuilds_without_duplicating_the_log(self, cache, out, answer):
         db = {'pkg-1.0': package(cache, 'pkg-1.0', [f'echo x >> {out}/runs'])}
         build(db, 'pkg-1.0', installed=['pkg-1.0'], force=True)

@@ -210,7 +210,8 @@ class Commands(object):
         Args:
             pkg (str): The name of the package to install. Ignored when
                 resume is True, since the journal already knows the target.
-            force (bool, optional): A flag to force the installation even if the package is already installed.
+            force (bool, optional): Build the requested package even if it is
+                already installed. Installed dependencies are still skipped.
             resume (bool): Continue the last interrupted build queue instead
                 of resolving a new one.
             rec (bool, optional): Also build recommended dependencies of pkg.
@@ -244,7 +245,7 @@ class Commands(object):
                 self.journal.start_queue(
                     target, pkg_queue,
                     metadata={'book': self.book} if self.book else None)
-            self._build_queue(pkg_queue, force)
+            self._build_queue(pkg_queue, target if force else None)
 
     def _check_resumable(self, state):
         """Refuses to resume a queue that this database does not describe.
@@ -293,19 +294,19 @@ class Commands(object):
                 'Another blfs-pm build is already running.', "red"))
             raise SystemExit(1) from None
 
-    def _build_queue(self, pkg_queue, force):
+    def _build_queue(self, pkg_queue, forced):
         """Downloads and builds a resolved queue, and closes it in the journal.
 
         Args:
             pkg_queue (list): The packages to build, in order.
-            force (bool): Also build packages that are already installed.
+            forced (str): The package to build even if it is installed, or None.
 
         Raises:
             SystemExit: If a package failed or the user quit.
 
         """
         to_build = [pkg for pkg in pkg_queue
-                    if self._skip_reason(pkg, force) is None]
+                    if self._skip_reason(pkg, pkg == forced) is None]
         self.download_deps(to_build)
         failed = False
         for pkg in to_build:
@@ -324,7 +325,7 @@ class Commands(object):
         else:
             try:
                 failed = not all(
-                    self.install_package(pkg, force) for pkg in pkg_queue)
+                    self.install_package(pkg, pkg == forced) for pkg in pkg_queue)
             except BuildQuit:
                 logging.info(colored('Stopping at your request.', "blue"))
                 self.journal.abort_queue(reason='stopped by the user')

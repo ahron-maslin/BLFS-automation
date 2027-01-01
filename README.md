@@ -46,7 +46,7 @@ Note: It is recommended to follow along the installation process in the BLFS boo
   
   -d PACKAGE, --download PACKAGE    Downloads a given BLFS package along with all of its dependencies.
 
-  -f, --force                       Force package installation even though it is already installed
+  -f, --force                       Build the given package even if it is already installed. Installed dependencies are not rebuilt.
 
   -l PACKAGE, --list PACKAGE        Lists all of the dependencies for a given BLFS package in order of installation.
 
@@ -85,6 +85,10 @@ development book changes daily: `blfs-pm --book-version svn --refresh-book`
 fetches the current one. Releases from 10.0 on are supported.
 
 An interrupted build can only be resumed with the edition it was started with.
+
+Installed packages are recorded with their version. After switching editions, a
+dependency counts as installed only if the version matches the new book;
+otherwise the newer version is built.
 
 ### State and cache locations
 

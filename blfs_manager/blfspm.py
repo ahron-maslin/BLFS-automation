@@ -28,7 +28,7 @@ def main():
     parser.add_argument('-d', '--download',
                         help='Downloads a given BLFS package with all of its dependencies.\n', metavar='PACKAGE')
     parser.add_argument(
-        '-f', '--force', help='Force package installation even though it is already installed\n', action='store_true')
+        '-f', '--force', help='Build the given package even if it is already installed. Installed dependencies are not rebuilt.\n', action='store_true')
     parser.add_argument(
         '-l', '--list', help='Lists all of the dependencies for a given BLFS package in order of installation.\n', metavar='PACKAGE', default=False)
     parser.add_argument('-o', '--optional',
