@@ -1,15 +1,12 @@
 from . import paths
+from .book import Book, DEFAULT_BOOK
 
-DEFAULT_BASE_URL = 'https://www.linuxfromscratch.org/blfs/view/stable/'
-SYSTEMD_BASE_URL = 'https://www.linuxfromscratch.org/blfs/view/stable-systemd/' 
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT x.y; rv:10.0) Gecko/20100101 Firefox/10.0'
-}
+DEFAULT_BASE_URL = Book.parse(DEFAULT_BOOK).url
 
 EXCEPTIONS = ['Xorg Libraries', 'Xorg Applications',
               'Xorg Fonts', 'Xorg Legacy']
 
-EXTENSIONS = ['.bz2', '.tar.xz', '.zip', '.tar.gz', '.patch', '.tgz']
+EXTENSIONS = ['.bz2', '.xz', '.gz', '.lz', '.zip', '.tgz', '.jar', '.patch']
 
 _LEGACY_PATHS = {
     'ROOT_PATH': lambda: paths.PACKAGE_DIR.parent,

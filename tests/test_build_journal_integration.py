@@ -5,15 +5,17 @@ These tests cover the wiring in commands.py: that build_pkg/install_package
 record the right events at the right points, and that --resume (build_pkg
 called with resume=True) picks up where an interrupted queue left off.
 
-Extraction and command execution are stubbed -- they are covered by
-tests/test_utils.py and the extraction tests in test_list_deps.py -- so these
-tests isolate the journal wiring itself.
+Extraction and command execution are stubbed -- tests/test_build.py runs the
+real thing -- so these tests isolate the journal wiring itself.
 """
+
+from pathlib import Path
 
 import pytest
 
-from blfs_manager.commands import Commands
+from blfs_manager.commands import BuildFailed, Commands
 from blfs_manager.journal import BuildJournal
+from blfs_manager.utils import BadArchiveError
 from tests.conftest import entry
 
 
@@ -25,20 +27,29 @@ def journal(tmp_path):
 @pytest.fixture
 def db():
     return {
-        'A-1.0': entry('A-1.0', required=['B-1.0']),
-        'B-1.0': entry('B-1.0'),
+        'A-1.0': entry('A-1.0', required=['B-1.0'], commands=['make'],
+                       urls=['https://example.invalid/A-1.0.tar.xz']),
+        'B-1.0': entry('B-1.0', commands=['make'],
+                       urls=['https://example.invalid/B-1.0.tar.xz']),
     }
 
 
 def stub_successful_build(monkeypatch):
-    monkeypatch.setattr(Commands, '_extract_source', lambda self, pkg: True)
-    monkeypatch.setattr(Commands, '_run_install_commands', lambda self, pkg: True)
-    monkeypatch.setattr(Commands, 'download_deps', lambda self, dlist: None)
+    monkeypatch.setattr(Commands, '_prepare_source',
+                        lambda self, pkg: Path('/fake/build/dir'))
+    monkeypatch.setattr(Commands, '_run_install_commands',
+                        lambda self, pkg, source_tree: 1)
+    monkeypatch.setattr(Commands, 'download_deps', lambda self, dlist: [])
+    monkeypatch.setattr(Commands, '_missing_sources', lambda self, pkg: [])
     monkeypatch.setattr(Commands, 'write_installed_log', lambda self: None)
-    monkeypatch.setattr('os.chdir', lambda path: None)
-    monkeypatch.setattr('os.getcwd', lambda: '/fake/build/dir')
     monkeypatch.setattr(
         'blfs_manager.commands.rmtree', lambda path, ignore_errors=False: None)
+
+
+def raise_error(error):
+    def raiser(*args):
+        raise error
+    return raiser
 
 
 def test_build_pkg_starts_and_completes_a_queue(db, journal, monkeypatch):
@@ -90,7 +101,8 @@ def test_book_section_is_recorded_as_skipped(journal, monkeypatch):
 
 def test_extraction_failure_is_recorded_as_failed(db, journal, monkeypatch):
     stub_successful_build(monkeypatch)
-    monkeypatch.setattr(Commands, '_extract_source', lambda self, pkg: False)
+    monkeypatch.setattr(Commands, '_prepare_source',
+                        raise_error(BadArchiveError('truncated')))
     action = Commands(db, [], journal=journal)
     journal.start_queue('B-1.0', ['B-1.0'])
 
@@ -104,7 +116,8 @@ def test_extraction_failure_is_recorded_as_failed(db, journal, monkeypatch):
 
 def test_failed_build_command_is_recorded_as_failed(db, journal, monkeypatch):
     stub_successful_build(monkeypatch)
-    monkeypatch.setattr(Commands, '_run_install_commands', lambda self, pkg: False)
+    monkeypatch.setattr(Commands, '_run_install_commands',
+                        raise_error(BuildFailed('command exited with status 2')))
     action = Commands(db, [], journal=journal)
     journal.start_queue('B-1.0', ['B-1.0'])
 
@@ -137,10 +150,7 @@ def test_resume_with_nothing_to_resume_does_not_crash(db, journal, monkeypatch):
     assert journal.history() == []
 
 
-def test_sigint_cleanup_aborts_the_active_queue(db, journal, monkeypatch, tmp_path):
-    monkeypatch.setattr('os.chdir', lambda path: None)
-    monkeypatch.setattr('os.path.exists', lambda path: False)
-    monkeypatch.setattr(Commands, 'write_installed_log', lambda self: None)
+def test_sigint_cleanup_aborts_the_active_queue(db, journal):
     action = Commands(db, [], journal=journal)
     journal.start_queue('A-1.0', ['B-1.0', 'A-1.0'])
     journal.start_package('B-1.0')

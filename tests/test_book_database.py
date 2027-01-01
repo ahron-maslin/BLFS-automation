@@ -1,8 +1,8 @@
-"""Regression tests against the real BLFS 11.3 database shipped with the project.
+"""Regression tests against the real BLFS databases shipped with the project.
 
 These guard the properties that actually matter to someone building a system:
 every required dependency is queued, and nothing is scheduled before what it
-needs. They are skipped if the database file is absent.
+needs. They run once for every shipped edition.
 """
 
 import json
@@ -12,15 +12,16 @@ import pytest
 from blfs_manager.commands import Commands
 from blfs_manager import paths
 
-_SEED_PATH = paths.packaged_db_path()
-
-pytestmark = pytest.mark.skipif(
-    _SEED_PATH is None, reason='book database not present')
+SHIPPED = paths.packaged_db_paths()
 
 
-@pytest.fixture(scope='module')
-def book():
-    with open(_SEED_PATH) as handle:
+def test_the_default_edition_ships():
+    assert paths.DEFAULT_DB_FILENAME in [path.name for path in SHIPPED]
+
+
+@pytest.fixture(scope='module', params=SHIPPED, ids=lambda path: path.name)
+def book(request):
+    with open(request.param) as handle:
         return json.load(handle)
 
 
@@ -90,7 +91,6 @@ def test_build_order_never_repeats_a_package(book, action):
 # list_deps() and is asserted here for every known cycle instead.
 KNOWN_CYCLES = [
     ('Cups-2.4.2', 'cups-filters-1.28.16'),
-    ('Shadow-4.13', 'Linux-PAM-1.5.2'),
     ('GDM-43.0', 'gnome-shell-43.3'),
     ('Phonon-4.11.1', 'Phonon-backend-gstreamer-4.10.0'),
     ('libnotify-0.8.1', 'xfce4-notifyd-0.8.1'),

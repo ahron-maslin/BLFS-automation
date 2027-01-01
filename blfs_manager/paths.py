@@ -18,11 +18,14 @@ Resolution order:
     3. XDG fallbacks for an unprivileged run.
 """
 
+import hashlib
 import logging
 import os
 import shutil
 import tempfile
 from pathlib import Path
+
+from .book import Book, DB_PREFIX, DEFAULT_BOOK
 
 STATE_DIR_ENV = 'BLFS_PM_STATE_DIR'
 CACHE_DIR_ENV = 'BLFS_PM_CACHE_DIR'
@@ -33,8 +36,14 @@ ROOT_CACHE_DIR = Path('/var/cache/blfs-pm/sources')
 APP_DIRNAME = 'blfs-pm'
 SOURCES_DIRNAME = 'sources'
 
-DB_GLOB = 'lfs-deps-*'
-DEFAULT_DB_FILENAME = 'lfs-deps-11.3'
+DB_GLOB = f'{DB_PREFIX}*'
+DEFAULT_DB_FILENAME = Book.parse(DEFAULT_BOOK).db_filename
+# SHA-256 of databases shipped by earlier releases. They pair some MD5 sums with
+# the wrong download, so an untouched copy is replaced on upgrade.
+SUPERSEDED_SEEDS = {
+    'baf07f777a55fd47c277f187778c16094cde2f78eae48a16c880ca6bf829a983',
+    '3f0bfcb2759c5c9b8269c940510753c8784797f5691450f6fd2effcf1225a2ea',
+}
 INSTALLED_LOG_NAME = '.installed_log'
 JOURNAL_NAME = 'build.jsonl'
 LEGACY_SOURCES_DIRNAME = 'blfs_sources'
@@ -173,42 +182,42 @@ def _databases_in(directory):
     return sorted(found, key=lambda p: p.name)
 
 
-def packaged_db_path(package_dir=None):
+def packaged_db_paths():
     """
-    Locate the read-only database shipped inside the installed package.
-
-    Args:
-        package_dir (pathlib.Path | str | None): Directory to search. Defaults
-            to the directory containing this module.
+    List the read-only databases shipped inside the installed package.
 
     Returns:
-        pathlib.Path | None: The packaged database, or None when no seed
-            shipped (in which case the caller has to scrape the book).
+        list[pathlib.Path]: One file per shipped edition, sorted by name.
     """
-    base = Path(package_dir) if package_dir is not None else PACKAGE_DIR
-    found = _databases_in(base)
-    return found[-1] if found else None
+    return _databases_in(PACKAGE_DIR)
 
 
-def db_path():
+def packaged_db_path(book=None):
+    """
+    Locate the read-only database shipped for an edition.
+
+    Args:
+        book (Book | None): The edition. Defaults to :data:`DEFAULT_BOOK`.
+
+    Returns:
+        pathlib.Path | None: The packaged database, or None when this edition
+            did not ship (in which case the caller has to scrape the book).
+    """
+    path = PACKAGE_DIR / (book.db_filename if book else DEFAULT_DB_FILENAME)
+    return path if path.is_file() else None
+
+
+def db_path(book=None):
     """
     Locate the writable database, without creating or seeding anything.
 
-    The packaged seed's filename wins because it names the book edition this
-    release was built against; a database already present in the state
-    directory is only used when nothing shipped.
+    Args:
+        book (Book | None): The edition. Defaults to :data:`DEFAULT_BOOK`.
 
     Returns:
         pathlib.Path: Path to the writable database. It may not exist yet.
     """
-    state = state_dir()
-    seed = packaged_db_path()
-    if seed is not None:
-        return state / seed.name
-    existing = _databases_in(state)
-    if existing:
-        return existing[-1]
-    return state / DEFAULT_DB_FILENAME
+    return state_dir() / (book.db_filename if book else DEFAULT_DB_FILENAME)
 
 
 def ensure_writable(path, mode=DIR_MODE):
@@ -284,15 +293,32 @@ def ensure_sources_dir():
     return ensure_writable(sources_dir())
 
 
-def ensure_db(seed=True):
+def _is_superseded(database):
+    """
+    Report whether a database is an unmodified copy of an older shipped one.
+
+    Args:
+        database (pathlib.Path): The database to check.
+
+    Returns:
+        bool: True when it can be replaced without losing anything.
+    """
+    digest = hashlib.sha256(database.read_bytes()).hexdigest()
+    return digest in SUPERSEDED_SEEDS
+
+
+def ensure_db(book=None, seed=True):
     """
     Return the writable database path, seeding it from the packaged copy.
+
+    An unmodified copy of a database shipped by an older release is replaced.
 
     A fresh install would otherwise scrape the whole book on first run. When
     no seed shipped, the returned path simply does not exist and the caller is
     expected to scrape into it.
 
     Args:
+        book (Book | None): The edition. Defaults to :data:`DEFAULT_BOOK`.
         seed (bool): Whether to copy the packaged database when the writable
             one is missing.
 
@@ -304,11 +330,11 @@ def ensure_db(seed=True):
         PermissionError: If seeding is required but the state directory is not
             writable.
     """
-    target = db_path()
-    if target.exists():
+    target = db_path(book)
+    source = packaged_db_path(book) if seed else None
+    if target.exists() and not (source and _is_superseded(target)):
         return target
 
-    source = packaged_db_path() if seed else None
     if source is None:
         logging.debug('No packaged database available - %s must be scraped.',
                       target)

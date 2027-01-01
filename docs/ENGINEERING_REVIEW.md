@@ -162,6 +162,9 @@ package, leaves the build tree in place for inspection, and does not record it
 as installed. **Difficulty: low.**
 
 #### 2.4 [FIXED] `rmtree()` could delete the entire source cache
+> The first fix missed archives whose first member is `./`. Every archive now
+> unpacks into a directory of its own.
+
 `commands.py:158-178` (original)
 
 In the book-section branch, when the directory already existed the code never
@@ -180,6 +183,9 @@ the book. **Difficulty: low.**
 ### HIGH
 
 #### 2.5 [FIXED] `elif ... == '' or 'y'` — always true
+> The first fix still ran the command on an unrecognised answer. It now asks
+> again.
+
 `commands.py:173` (original)
 
 ```python
@@ -264,14 +270,14 @@ until a `JSONDecodeError` with no recovery path. **Fix:** write to `.tmp` and
 | Severity | Issue | Detail | Status |
 |---|---|---|---|
 | **High** | Path traversal guard bypass | `commonprefix` string comparison — see 2.7 | **[FIXED]** |
-| **High** | Symlink escape during extraction | `safe_extract()` validated member *paths* but not symlink/hardlink **targets**. A member `pkg/link -> ../../../etc/passwd` followed by a write through it escapes the root. Everything runs as **root**. | **[FIXED]** link targets validated |
+| **High** | Symlink escape during extraction | `safe_extract()` validated member *paths* but not symlink/hardlink **targets**. A member `pkg/link -> ../../../etc/passwd` followed by a write through it escapes the root. Everything runs as **root**. | **[FIXED]** link targets validated, including hard links and symlink chains |
 | **High** | MD5 for integrity | MD5 is collision-broken. It is what the book publishes, so it must stay — but it should be a *floor*, not the ceiling. | Open — see 5.1 |
 | **Medium** | Unverified downloads on the `-a` path and for patches | Patches have no recorded sum; files are executed as root at build time | Partially fixed (warns explicitly) |
 | **Medium** | `wget` library (3.2, unmaintained since 2015) | No TLS-verification control, no timeout, no resume, writes to CWD | Open — see 5.2 |
 | **Medium** | Existing files never re-verified | A file already in `blfs_sources/` is trusted forever; a corrupt or tampered cache entry is used silently | Open — see 5.3 |
 | **Low** | `sh -c` with book-sourced strings | Intentional (the book *is* shell commands) — not injection, but it means database integrity is a code-execution boundary | Documented |
 | **Low** | Sources and install log live in `site-packages` | `DOWNLOAD_PATH`/`INSTALLED_PATH` derive from `ROOT_PATH`; a pip upgrade destroys state, and it forces root writes to a library directory | Open — see 5.4 |
-| **Low** | No lockfile | Two concurrent `blfs-pm` runs interleave writes to `.installed_log` and the source cache | Open |
+| **Low** | No lockfile | Two concurrent `blfs-pm` runs interleave writes to `.installed_log` and the source cache | **[FIXED]** builds, downloads and the install log are locked |
 
 ### Dependency vulnerabilities (Dependabot) — [FIXED]
 
@@ -390,7 +396,7 @@ This is the single feature most likely to save users from a broken system.
 or overnight build. *Approach:* `--yes` / `--dry-run`. Keep interactive as the
 default — that is the project's philosophy. *Complexity: low. Effort: 1 day.*
 
-**6.6 Multi-version book support.** *Why:* `DB_FILENAME` hardcodes `11.3`;
+**6.6 [DONE] Multi-version book support.** *Why:* `DB_FILENAME` hardcodes `11.3`;
 BLFS releases twice a year and users track `stable` or `svn`. *Approach:*
 `lfs-deps-<version>` files selected by `--book-version`, version recorded in
 the DB itself. *Complexity: low. Effort: 1–2 days.* Already on the project TODO.
@@ -576,7 +582,7 @@ a custom package format. Each conflicts with BLFS's purpose.
 - [ ] `pyproject.toml`; drop generated `README.rst` (§6)
 - [ ] README corrections; `CONTRIBUTING.md`; issue templates (§9)
 - [ ] Remove committed `.installed_log` / `blfs_sources/` (§9)
-- [ ] Concurrency lockfile (§3)
+- [x] Concurrency lockfile (§3)
 
 ---
 

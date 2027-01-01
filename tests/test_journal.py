@@ -164,6 +164,16 @@ class TestDamagedJournal:
         assert state.completed == ['D-1.0', 'B-1.0']
         assert state.remaining == ['C-1.0', 'A-1.0']
 
+    def test_writing_after_a_truncated_line_starts_a_new_one(
+            self, journal, journal_path):
+        """Otherwise the first event after a power cut is lost as well."""
+        build_through(journal, 1)
+        truncate_last_line(journal_path)
+
+        journal.start_queue('Z-1.0', ['Y-1.0', 'Z-1.0'])
+
+        assert journal.resume_state().target == 'Z-1.0'
+
     def test_garbage_line_in_the_middle_is_skipped(self, journal, journal_path):
         build_through(journal, 2)
         with open(journal_path, 'a') as handle:
@@ -258,11 +268,75 @@ class TestResume:
 
         assert journal.resume_state() is None
 
-    def test_aborted_queue_is_not_resumable(self, journal):
+    def test_aborted_queue_is_resumable(self, journal):
+        """Ctrl+C aborts the queue, and --resume promises to continue it."""
         build_through(journal, 2)
         journal.abort_queue(reason='interrupted')
 
+        assert journal.resume_state().remaining == ['C-1.0', 'A-1.0']
+
+    def test_failed_queue_is_resumable(self, journal):
+        build_through(journal, 2)
+        journal.start_package('C-1.0')
+        journal.fail_package('C-1.0', status=1)
+        journal.complete_queue()
+
+        state = journal.resume_state()
+        assert state.failed == 'C-1.0'
+        assert state.remaining == ['C-1.0', 'A-1.0']
+
+    def test_a_newer_build_of_the_same_target_supersedes_the_old_one(self, journal):
+        build_through(journal, 2)
+        journal.abort_queue(reason='interrupted')
+        build_through(journal, 4)
+        journal.complete_queue()
+
         assert journal.resume_state() is None
+
+    def test_an_unrelated_finished_build_does_not_hide_an_interrupted_one(
+            self, journal):
+        build_through(journal, 2)
+        journal.abort_queue(reason='interrupted')
+        build_through(journal, 1, queue=['C-1.0'], target='C-1.0')
+        journal.complete_queue()
+
+        assert journal.resume_state().target == 'A-1.0'
+
+    def test_a_resumed_queue_that_is_killed_again_stays_resumable(self, journal):
+        build_through(journal, 2)
+        journal.abort_queue(reason='interrupted')
+        journal.resume_queue()
+        journal.start_package('C-1.0')
+
+        assert journal.resume_state().in_progress == 'C-1.0'
+        assert journal.history()[0].outcome == OUTCOME_UNFINISHED
+
+    def test_skipping_a_package_that_failed_earlier_settles_it(self, journal):
+        """The user installed it by hand between the failure and --resume."""
+        build_through(journal, 3)
+        journal.fail_package('A-1.0', status=1)
+        journal.complete_queue()
+        journal.resume_queue()
+        journal.skip_package('A-1.0', reason='already installed')
+        journal.complete_queue()
+
+        assert journal.history()[0].outcome == OUTCOME_COMPLETED
+        assert journal.resume_state() is None
+
+    def test_book_edition_is_exposed(self, journal):
+        journal.start_queue('A-1.0', QUEUE, metadata={'book': '12.4-systemd'})
+        assert journal.resume_state().book == '12.4-systemd'
+
+    @pytest.mark.parametrize('metadata', [None, {}, {'flags': []}])
+    def test_book_edition_is_optional(self, journal, metadata):
+        journal.start_queue('A-1.0', QUEUE, metadata=metadata)
+        assert journal.resume_state().book is None
+
+    def test_malformed_metadata_is_tolerated(self, journal, journal_path):
+        journal.start_queue('A-1.0', QUEUE)
+        event = json.loads(lines(journal_path)[0])
+        journal_path.write_text(json.dumps({**event, 'metadata': 'junk'}) + '\n')
+        assert journal.resume_state().book is None
 
     def test_the_most_recent_unfinished_queue_wins(self, journal):
         build_through(journal, 4)
@@ -373,6 +447,49 @@ class TestRotation:
         assert state.skipped == ['B-1.0']
         assert state.in_progress == 'C-1.0'
         assert state.remaining == ['C-1.0', 'A-1.0']
+
+    @pytest.mark.parametrize('finish', [
+        lambda journal: None,
+        lambda journal: journal.abort_queue(reason='interrupted'),
+        lambda journal: (journal.fail_package('C-1.0', status=1),
+                         journal.complete_queue()),
+    ])
+    def test_rotation_preserves_an_interrupted_queue_and_its_book(
+            self, journal_path, finish):
+        BuildJournal(journal_path).start_queue(
+            'A-1.0', QUEUE, metadata={'book': '12.4'})
+        journal = BuildJournal(journal_path, max_bytes=512)
+        journal._queue_id = journal.read_events()[0]['queue_id']
+        journal.complete_package('D-1.0')
+        finish(journal)
+        self._fill(journal)
+        journal.complete_queue()
+        assert journal_path.with_suffix('.jsonl.1').is_file()
+
+        state = BuildJournal(journal_path).resume_state()
+        assert state.target == 'A-1.0'
+        assert state.book == '12.4'
+        assert state.completed == ['D-1.0']
+
+    def test_interrupted_rotation_keeps_the_queue(self, journal_path, monkeypatch):
+        """The unfinished queue must be on disk at every step of a rotation."""
+        journal = BuildJournal(journal_path, max_bytes=512)
+        journal.start_queue('A-1.0', QUEUE)
+        journal.complete_package('D-1.0')
+        seen = []
+        for name in ('replace', 'write', 'fsync'):
+            real = getattr(os, name)
+
+            def spy(*args, _real=real):
+                seen.append(BuildJournal(journal_path).resume_state())
+                return _real(*args)
+            monkeypatch.setattr(os, name, spy)
+        for index in range(4):
+            journal.record_command('B-1.0', 'echo ' + 'y' * PAD, 0)
+
+        assert journal_path.with_suffix('.jsonl.1').is_file()
+        assert all(state is not None and state.completed == ['D-1.0']
+                   for state in seen)
 
     def test_carried_events_are_flagged(self, journal_path):
         journal = BuildJournal(journal_path, max_bytes=512)
@@ -536,6 +653,32 @@ class TestConcurrentAppends:
         assert len(raw) == writers * (per_writer + 1)
         for line in raw:
             assert isinstance(json.loads(line), dict)
+
+
+    def test_a_signal_handler_can_write_during_a_write(self, journal, monkeypatch):
+        """Ctrl+C aborts the queue from wherever the build happens to be."""
+        journal.start_queue('A-1.0', QUEUE)
+        real = os.pread
+
+        def interrupted(*args):
+            monkeypatch.setattr(os, 'pread', real)
+            signal.raise_signal(signal.SIGINT)
+            return real(*args)
+
+        def handler(signum, frame):
+            journal.abort_queue(reason='interrupted')
+            raise SystemExit(1)
+
+        previous = signal.signal(signal.SIGINT, handler)
+        monkeypatch.setattr(os, 'pread', interrupted)
+        try:
+            with pytest.raises(SystemExit):
+                journal.complete_package('D-1.0')
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+        assert journal.history()[0].outcome == OUTCOME_ABORTED
+        assert journal.resume_state().remaining == QUEUE
 
 
 class TestClear:
