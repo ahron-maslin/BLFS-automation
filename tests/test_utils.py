@@ -1,14 +1,15 @@
-"""Tests for extraction safety, checksum handling and command execution."""
+"""Tests for extraction safety and the locks between concurrent runs."""
 
-import hashlib
 import io
-import os
+import stat
 import tarfile
+import zipfile
 
 import pytest
 
 from blfs_manager.utils import (
-    change_dir, is_within_directory, md5_check, run_cmd, safe_extract,
+    LockHeldError, BadArchiveError, extract_archive, file_lock,
+    is_within_directory, safe_extract,
 )
 
 
@@ -58,7 +59,7 @@ class TestSafeExtract:
         dest = tmp_path / 'out'
         dest.mkdir()
         with tarfile.open(archive) as tar:
-            with pytest.raises(Exception, match='Path Traversal'):
+            with pytest.raises(BadArchiveError, match='Path Traversal'):
                 safe_extract(tar, str(dest))
         assert not (tmp_path / 'escaped.txt').exists()
 
@@ -67,7 +68,7 @@ class TestSafeExtract:
         dest = tmp_path / 'out'
         dest.mkdir()
         with tarfile.open(archive) as tar:
-            with pytest.raises(Exception, match='Traversal'):
+            with pytest.raises(BadArchiveError, match='Traversal'):
                 safe_extract(tar, str(dest))
 
     def test_rejects_symlink_escaping_root(self, tmp_path):
@@ -77,79 +78,105 @@ class TestSafeExtract:
         dest = tmp_path / 'out'
         dest.mkdir()
         with tarfile.open(archive) as tar:
-            with pytest.raises(Exception, match='Traversal'):
+            with pytest.raises(BadArchiveError, match='Traversal'):
                 safe_extract(tar, str(dest))
 
+    def _extract(self, tmp_path, *members):
+        """Extracts (name, type, linkname) members; a type of None is a file."""
+        archive = tmp_path / 'evil.tar'
+        with tarfile.open(archive, 'w') as tar:
+            for name, link_type, linkname in members:
+                info = tarfile.TarInfo(name)
+                if link_type is None:
+                    info.size = len(b'payload')
+                    tar.addfile(info, io.BytesIO(b'payload'))
+                else:
+                    info.type = link_type
+                    info.linkname = linkname
+                    tar.addfile(info)
+        dest = tmp_path / 'out'
+        dest.mkdir()
+        with tarfile.open(archive) as tar:
+            safe_extract(tar, str(dest))
+        return dest
 
-class TestMd5Check:
-    def _file(self, tmp_path, content=b'blfs'):
-        target = tmp_path / 'src.tar.gz'
-        target.write_bytes(content)
-        return target, hashlib.md5(content).hexdigest()
+    def test_rejects_hardlink_escaping_root(self, tmp_path):
+        """A hard link's target is relative to the archive root, not to itself."""
+        victim = tmp_path / 'victim'
+        victim.write_text('original')
+        with pytest.raises(BadArchiveError, match='Link Traversal'):
+            self._extract(tmp_path,
+                          ('pkg/sub/link', tarfile.LNKTYPE, '../victim'),
+                          ('pkg/sub/link', None, None))
+        assert victim.read_text() == 'original'
 
-    def test_accepts_matching_hash(self, tmp_path):
-        target, digest = self._file(tmp_path)
-        md5_check(str(target), digest)
-        assert target.exists()
+    def test_accepts_hardlink_to_another_directory(self, tmp_path):
+        dest = self._extract(tmp_path,
+                             ('pkg/a/file', None, None),
+                             ('pkg/b/link', tarfile.LNKTYPE, 'pkg/a/file'))
+        assert (dest / 'pkg' / 'b' / 'link').read_bytes() == b'payload'
 
-    def test_is_case_insensitive(self, tmp_path):
-        target, digest = self._file(tmp_path)
-        md5_check(str(target), digest.upper())
-        assert target.exists()
+    def test_rejects_escape_through_a_chain_of_symlinks(self, tmp_path):
+        """`here/..` looks harmless until `here` itself is a symlink."""
+        with pytest.raises(BadArchiveError, match='Traversal'):
+            self._extract(tmp_path,
+                          ('here', tarfile.SYMTYPE, '.'),
+                          ('up', tarfile.SYMTYPE, 'here/..'),
+                          ('up/escaped', None, None))
+        assert not (tmp_path / 'escaped').exists()
 
-    def test_rejects_and_removes_corrupt_download(self, tmp_path):
-        target, _ = self._file(tmp_path)
-        with pytest.raises(OSError, match='does not match'):
-            md5_check(str(target), '0' * 32)
-        assert not target.exists(), 'corrupt file must not be left behind'
-
-    def test_missing_hash_warns_but_keeps_file(self, tmp_path):
-        # Patch URLs carry no MD5 sum in the book.
-        target, _ = self._file(tmp_path)
-        md5_check(str(target), None)
-        assert target.exists()
-
-    def test_non_md5_hash_is_ignored(self, tmp_path):
-        # The book scrape yields junk like "frequently" for install-tl-unx.
-        target, _ = self._file(tmp_path)
-        md5_check(str(target), 'frequently')
-        assert target.exists()
-
-    def test_large_file_is_streamed(self, tmp_path):
-        content = b'x' * (4 * 1024 * 1024 + 7)
-        target, digest = self._file(tmp_path, content)
-        md5_check(str(target), digest)
+    @pytest.mark.parametrize('kind', [
+        tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE])
+    def test_rejects_device_nodes(self, tmp_path, kind):
+        with pytest.raises(BadArchiveError, match='special file'):
+            self._extract(tmp_path, ('pkg/node', kind, ''))
 
 
-class TestChangeDir:
-    def test_extracts_cd_target(self):
-        assert change_dir(['cd', 'build']) == 'build'
+class TestExtractArchive:
+    def test_zip_keeps_the_executable_bit(self, tmp_path):
+        archive = tmp_path / 'pkg.zip'
+        with zipfile.ZipFile(archive, 'w') as handle:
+            info = zipfile.ZipInfo('pkg/configure')
+            info.external_attr = (stat.S_IFREG | 0o755) << 16
+            handle.writestr(info, '#!/bin/sh')
+            handle.writestr('pkg/README', 'x')
 
-    def test_returns_empty_without_cd(self):
-        assert change_dir(['make', 'install']) == ''
+        tree = extract_archive(archive, tmp_path)
 
-    def test_finds_cd_mid_command(self):
-        assert change_dir(['mkdir', 'build', '&&', 'cd', 'build']) == 'build'
+        assert tree == tmp_path / 'pkg'
+        assert (tree / 'configure').stat().st_mode & 0o111 == 0o111
+        assert (tree / 'README').stat().st_mode & 0o111 == 0
+
+    def test_zip_cannot_write_outside(self, tmp_path):
+        archive = tmp_path / 'pkg.zip'
+        with zipfile.ZipFile(archive, 'w') as handle:
+            handle.writestr('../../escaped', 'x')
+        extract_archive(archive, tmp_path)
+        assert not (tmp_path / 'escaped').exists()
+        assert not (tmp_path.parent / 'escaped').exists()
+
+    def test_replaces_a_tree_left_by_an_earlier_attempt(self, tmp_path):
+        archive = tmp_path / 'pkg.zip'
+        with zipfile.ZipFile(archive, 'w') as handle:
+            handle.writestr('pkg/README', 'x')
+        (tmp_path / 'pkg' / 'build').mkdir(parents=True)
+        tree = extract_archive(archive, tmp_path)
+        assert [p.name for p in tree.iterdir()] == ['README']
+
+    def test_an_empty_archive_is_refused(self, tmp_path):
+        archive = tmp_path / 'pkg.zip'
+        zipfile.ZipFile(archive, 'w').close()
+        with pytest.raises(BadArchiveError, match='empty'):
+            extract_archive(archive, tmp_path)
+        assert list(tmp_path.iterdir()) == [archive]
 
 
-class TestRunCmd:
-    def test_returns_zero_on_success(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        assert run_cmd('true') == 0
-
-    def test_reports_failure(self, tmp_path, monkeypatch):
-        # Previously the exit status was discarded and builds "succeeded".
-        monkeypatch.chdir(tmp_path)
-        assert run_cmd('exit 3') == 3
-
-    def test_failing_command_does_not_change_directory(self, tmp_path, monkeypatch):
-        (tmp_path / 'build').mkdir()
-        monkeypatch.chdir(tmp_path)
-        run_cmd('false && cd build')
-        assert os.path.realpath(os.getcwd()) == os.path.realpath(tmp_path)
-
-    def test_cd_persists_into_the_process(self, tmp_path, monkeypatch):
-        (tmp_path / 'build').mkdir()
-        monkeypatch.chdir(tmp_path)
-        assert run_cmd('cd build') == 0
-        assert os.path.realpath(os.getcwd()) == os.path.realpath(tmp_path / 'build')
+class TestFileLock:
+    def test_lock_is_exclusive_while_held(self, tmp_path):
+        lock = tmp_path / 'state' / 'lock'
+        with file_lock(lock):
+            with pytest.raises(LockHeldError):
+                with file_lock(lock, blocking=False):
+                    pass
+        with file_lock(lock, blocking=False):
+            pass

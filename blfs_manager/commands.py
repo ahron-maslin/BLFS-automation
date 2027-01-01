@@ -1,15 +1,57 @@
-import tarfile
-import zipfile
-import os
 import logging
+import os
+import platform
+import re
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from shutil import rmtree
+from urllib.parse import unquote, urlsplit
+
 from termcolor import colored
 
 from .define import DbTypes, EXCEPTIONS, EXTENSIONS
 from . import paths
-from .downloader import Downloader
+from .downloader import ChecksumError, Downloader
 from .journal import BuildJournal
-from .utils import run_cmd, safe_extract, rlinput, check_dir
+from .shell import BuildShell
+from .utils import (
+    BadArchiveError, LockHeldError, extract_archive, file_lock,
+    load_installed_log, rlinput,
+)
+
+BUILD_LOCK_NAME = '.build.lock'
+INSTALLED_LOCK_NAME = '.installed_log.lock'
+DOWNLOAD_LOCK_NAME = '.download.lock'
+
+
+class BuildFailed(Exception):
+    """Raised when a package could not be built; the message says why."""
+
+
+class BuildQuit(Exception):
+    """Raised when the user asks to stop building."""
+
+
+@dataclass
+class SourceFile:
+    """One file a package needs, and everywhere it can be fetched from.
+
+    Attributes:
+        filename (str): Name of the file in the source cache.
+        mirrors (list): URLs serving the file.
+        md5 (str): The MD5 sum recorded for the file, if any.
+
+    """
+
+    filename: str
+    mirrors: list = field(default_factory=list)
+    md5: str = None
+
+    @property
+    def is_patch(self):
+        """bool: True for a patch, which the book lists without an MD5 sum."""
+        return '.patch' in self.filename
+
 
 class Commands(object):
     """Class to handle installation of BLFS packages.
@@ -17,14 +59,18 @@ class Commands(object):
     Args:
         database (dict): Dictionary containing information on BLFS packages.
         installed (list): List of installed BLFS packages.
+        journal (BuildJournal): Build journal to record progress to.
+        book (str): Edition of the book the database describes.
 
     Attributes:
         database (dict): Dictionary containing information on BLFS packages.
         installed (list): List of installed BLFS packages.
+        journal (BuildJournal): Build journal progress is recorded to.
+        book (str): Edition of the book the database describes, if known.
 
     """
 
-    def __init__(self, database, installed, journal=None):
+    def __init__(self, database, installed, journal=None, book=None):
         """Initializes Commands with a database of BLFS packages and a list of installed packages.
 
         Args:
@@ -32,47 +78,54 @@ class Commands(object):
             installed (list): List of installed BLFS packages.
             journal (BuildJournal, optional): Build journal to record progress
                 to. Defaults to the one at the resolved state directory.
+            book (str, optional): Edition of the book the database describes,
+                e.g. '12.4' or '12.4-systemd'. Recorded with every build, so
+                that --resume never mixes two editions.
 
         """
         self.database = database
         self.installed = installed
-        # Set once a build directory exists; cleanup() may fire before then.
-        self.package_dir = None
+        self.book = book
         self.journal = journal if journal is not None else BuildJournal(paths.journal_path())
 
     def write_installed_log(self):
-        """Writes the list of installed packages to a logfile."""
+        """Adds the installed packages to the logfile.
+
+        Packages another blfs-pm process recorded in the meantime are kept.
+        """
         # Write-then-rename: a crash or power loss mid-write must not truncate
         # the record of what is already on the system.
         installed_path = paths.installed_log_path()
         tmp_path = f'{installed_path}.tmp'
         try:
-            with open(tmp_path, 'w') as install_file:
-                for i in self.installed:
-                    install_file.write(f'{i}\n')
-            os.replace(tmp_path, installed_path)
+            with file_lock(paths.state_dir() / INSTALLED_LOCK_NAME):
+                recorded = load_installed_log()
+                packages = list(dict.fromkeys([*recorded, *self.installed]))
+                if packages == recorded:
+                    return
+                with open(tmp_path, 'w', encoding='utf-8') as install_file:
+                    install_file.writelines(f'{pkg}\n' for pkg in packages)
+                os.replace(tmp_path, installed_path)
         except OSError as exc:
             logging.error(colored(
                 f'Could not write installed-package log ({exc}) - '
                 f'run as root so progress can be recorded.', "red"))
-    
+
     def cleanup(self, signum, frame):
-        """Cleans up installation when the user interrupts it using the keyboard interrupt (ctrl-c).
+        """Stops when the user interrupts blfs-pm with the keyboard (ctrl-c).
+
+        Only the journal is written here. The build tree and the installed log
+        are dealt with while SystemExit unwinds: by then the interrupted
+        command is gone, and no lock this process holds can block it.
 
         Args:
             signum (int): The signal number.
             frame (object): The current stack frame.
 
         """
-        # Step out of the build tree before removing it.
-        sources = paths.sources_dir()
-        os.chdir(sources if sources.is_dir() else os.sep)
-        if self.package_dir and os.path.exists(self.package_dir):
-            rmtree(self.package_dir, ignore_errors=True)
-
         logging.error(colored('Installation interrupted - exiting.', 'red'))
-        self.journal.abort_queue(reason='interrupted (SIGINT)')
-        self.write_installed_log()
+        if self.journal.abort_queue(reason='interrupted (SIGINT)') is not None:
+            self._log_resume_hint()
         raise SystemExit(1)
 
     def check_pkg_status(self, pkg, kconf=False):
@@ -146,12 +199,14 @@ class Commands(object):
         self.search(pkg)
         self.check_pkg_status(pkg, kconf=True)
 
-        commands_list = list(map(lambda x: x, self.database[pkg][DbTypes.COMMANDS]))
-        return commands_list
+        return list(self.database[pkg][DbTypes.COMMANDS])
 
-    def build_pkg(self, pkg, force=None, resume=False):
+    def build_pkg(self, pkg, force=None, resume=False, rec=None, opt=None):
         """
-        Installs a given BLFS package on the system.
+        Installs a given BLFS package on the system, dependencies first.
+
+        The queue stops at the first package that fails, because everything
+        after it may depend on it. It can then be continued with resume.
 
         Args:
             pkg (str): The name of the package to install. Ignored when
@@ -159,29 +214,157 @@ class Commands(object):
             force (bool, optional): A flag to force the installation even if the package is already installed.
             resume (bool): Continue the last interrupted build queue instead
                 of resolving a new one.
+            rec (bool, optional): Also build recommended dependencies of pkg.
+            opt (bool, optional): Also build recommended and optional
+                dependencies of pkg.
 
         Returns:
             None
+
+        Raises:
+            SystemExit: If the queue could not be built to the end.
         """
         if resume:
-            state = self.journal.resume_queue()
+            state = self.journal.resume_state()
             if state is None:
                 logging.info(colored(
                     'Nothing to resume - no interrupted build queue found.', "blue"))
                 return
-            pkg_queue = state.remaining
-            logging.info(colored(
-                f'Resuming build of "{state.target}" - '
-                f'{len(pkg_queue)} package(s) remaining.', "green"))
+            self._check_resumable(state)
+            target, pkg_queue = state.target, state.remaining
         else:
-            self.search(pkg)
-            pkg_queue = self.list_deps(pkg)
-            self.journal.start_queue(pkg, pkg_queue)
+            target, pkg_queue = pkg, self.list_deps(pkg, rec, opt)
 
-        self.download_deps(pkg_queue)
-        for package in pkg_queue:
-            self.install_package(package, force)
+        with self._build_lock():
+            if resume:
+                logging.info(colored(
+                    f'Resuming build of "{target}" - '
+                    f'{len(pkg_queue)} package(s) remaining.', "green"))
+                self.journal.resume_queue()
+            else:
+                self.journal.start_queue(
+                    target, pkg_queue,
+                    metadata={'book': self.book} if self.book else None)
+            self._build_queue(pkg_queue, force)
+
+    def _check_resumable(self, state):
+        """Refuses to resume a queue that this database does not describe.
+
+        Package names and versions differ between editions of the book, so the
+        rest of the queue would be skipped as unknown or built from the wrong
+        instructions.
+
+        Args:
+            state (ResumeState): The interrupted queue.
+
+        Raises:
+            SystemExit: If the queue belongs to another edition.
+
+        """
+        if state.book is not None and state.book != self.book:
+            logging.error(colored(
+                f'The interrupted build of "{state.target}" uses BLFS '
+                f'{state.book}, but the selected book is '
+                f'{f"BLFS {self.book}" if self.book else "an unknown edition"}. '
+                f'Select BLFS {state.book} to resume it, or start a new build.',
+                "red"))
+            raise SystemExit(1)
+        if state.target not in self.database:
+            logging.error(colored(
+                f'The interrupted build of "{state.target}" cannot be resumed: '
+                f'this edition of the book has no such package.', "red"))
+            raise SystemExit(1)
+
+    @contextmanager
+    def _build_lock(self):
+        """Keeps two builds from sharing source trees and the journal.
+
+        Yields:
+            None
+
+        Raises:
+            SystemExit: If another build is running.
+
+        """
+        try:
+            with file_lock(paths.state_dir() / BUILD_LOCK_NAME, blocking=False):
+                yield
+        except LockHeldError:
+            logging.error(colored(
+                'Another blfs-pm build is already running.', "red"))
+            raise SystemExit(1) from None
+
+    def _build_queue(self, pkg_queue, force):
+        """Downloads and builds a resolved queue, and closes it in the journal.
+
+        Args:
+            pkg_queue (list): The packages to build, in order.
+            force (bool): Also build packages that are already installed.
+
+        Raises:
+            SystemExit: If a package failed or the user quit.
+
+        """
+        to_build = [pkg for pkg in pkg_queue
+                    if self._skip_reason(pkg, force) is None]
+        self.download_deps(to_build)
+        failed = False
+        for pkg in to_build:
+            missing = self._missing_sources(pkg)
+            if missing:
+                failed = True
+                self.journal.fail_package(
+                    pkg, reason=f'missing source files: {", ".join(missing)}')
+                logging.error(colored(
+                    f'"{pkg}" cannot be built without {", ".join(missing)}.', "red"))
+
+        if failed:
+            logging.error(colored(
+                f'Nothing was built. If a download keeps failing, place the '
+                f'file in {paths.sources_dir()} yourself.', "red"))
+        else:
+            try:
+                failed = not all(
+                    self.install_package(pkg, force) for pkg in pkg_queue)
+            except BuildQuit:
+                logging.info(colored('Stopping at your request.', "blue"))
+                self.journal.abort_queue(reason='stopped by the user')
+                self._log_resume_hint()
+                raise SystemExit(1) from None
+
         self.journal.complete_queue()
+        if failed:
+            self._log_resume_hint()
+            raise SystemExit(1)
+
+    @staticmethod
+    def _log_resume_hint():
+        """Tells the user how to continue an interrupted queue."""
+        logging.info(colored(
+            'Run blfs-pm --resume to continue this build.', "blue"))
+
+    def _skip_reason(self, pkg, force):
+        """Decides whether the queue should step over a package.
+
+        Args:
+            pkg (str): The package name.
+            force (bool): Whether installed packages are built again.
+
+        Returns:
+            str: Why the package is not built, or None if it is.
+
+        """
+        if pkg in self.installed and not force:
+            return 'already installed'
+        if pkg in EXCEPTIONS:
+            return 'book section - manual install'
+        if pkg not in self.database:
+            return 'not in the database - manual install'
+        if self.database[pkg][DbTypes.TYPE] != 'BLFS':
+            return 'not a BLFS package - manual install'
+        if not self.database[pkg][DbTypes.COMMANDS]:
+            return 'no build commands recorded - manual install'
+        return None
 
     def install_package(self, pkg, force):
         """
@@ -192,145 +375,170 @@ class Commands(object):
             force (bool): A flag to force the installation even if the package is already installed.
 
         Returns:
-            None
+            bool: False if the build failed, True if the package was installed
+                or deliberately skipped.
+
+        Raises:
+            BuildQuit: If the user asked to stop.
         """
-        if pkg in self.installed and not force:
-            logging.info(colored(f'"{pkg}" has already been installed - skipping', "blue"))
-            self.journal.skip_package(pkg, reason='already installed')
-            return
-
-        if pkg in EXCEPTIONS:
-            logging.info(colored(
-                f'"{pkg}" is a book section, not a single package - '
-                f'follow the BLFS book to install it manually.', "blue"))
-            self.journal.skip_package(pkg, reason='book section - manual install')
-            return
-
-        if self.database.get(pkg, {}).get(DbTypes.TYPE) != 'BLFS':
-            self.check_pkg_status(pkg)
-            logging.info(colored(
-                f'"{pkg}" is not a BLFS package - install it manually, '
-                f'then re-run to continue.', "blue"))
-            self.journal.skip_package(pkg, reason='not a BLFS package')
-            return
+        reason = self._skip_reason(pkg, force)
+        if reason is not None:
+            logging.info(colored(f'Skipping "{pkg}": {reason}.', "blue"))
+            if pkg not in self.installed:
+                self.check_pkg_status(pkg)
+                logging.info(colored(
+                    'Packages that need it will not build until you have '
+                    'installed it yourself by following the book.', "blue"))
+            self.journal.skip_package(pkg, reason=reason)
+            return True
 
         logging.info(colored(f'Installing {pkg}.\n', "green"))
         self.journal.start_package(pkg)
-        os.chdir(paths.sources_dir())
-
-        if not self._extract_source(pkg):
-            self.journal.fail_package(pkg, reason='extraction failed')
-            return
-
-        self.package_dir = os.getcwd()
-        self.journal.record_extracted(pkg, self.package_dir)
         try:
-            if not self._run_install_commands(pkg):
-                logging.error(colored(
-                    f'Build of "{pkg}" failed - leaving {self.package_dir} '
-                    f'in place so you can inspect it.', "red"))
-                self.journal.fail_package(pkg, reason='build command failed or declined')
-                return
-            # Record regardless of --force: the package really is on the system
-            # now, and dropping it would make the next run rebuild it.
-            if pkg not in self.installed:
-                self.installed.append(pkg)
-            self.write_installed_log()
-            logging.info(colored(f'Successfully installed {pkg}!', "green"))
-            self.journal.complete_package(pkg)
-        finally:
-            os.chdir(paths.sources_dir())
+            source_tree = self._prepare_source(pkg)
+        except (BadArchiveError, OSError) as exc:
+            logging.error(colored(str(exc), "red"))
+            self.journal.fail_package(pkg, reason='extraction failed')
+            return False
 
-        rmtree(self.package_dir, ignore_errors=True)
-        self.package_dir = None
+        self.journal.record_extracted(pkg, source_tree)
+        try:
+            commands_run = self._run_install_commands(pkg, source_tree)
+        except (BuildFailed, BuildQuit) as exc:
+            logging.error(colored(
+                f'"{pkg}" was not installed - leaving {source_tree} '
+                f'in place so you can inspect it.', "red"))
+            if isinstance(exc, BuildQuit):
+                raise
+            self.journal.fail_package(pkg, reason=str(exc))
+            return False
+        except BaseException:
+            rmtree(source_tree, ignore_errors=True)
+            raise
 
-    def _extract_source(self, pkg):
-        """Extracts the source tarball/zip for pkg and enters its directory.
+        rmtree(source_tree, ignore_errors=True)
+        if not commands_run:
+            logging.info(colored(
+                f'No command was run for "{pkg}" - not recording it as '
+                f'installed.', "blue"))
+            self.journal.skip_package(pkg, reason='every command was declined')
+            return True
+
+        # Record regardless of --force: the package really is on the system
+        # now, and dropping it would make the next run rebuild it.
+        if pkg not in self.installed:
+            self.installed.append(pkg)
+        self.write_installed_log()
+        logging.info(colored(f'Successfully installed {pkg}!', "green"))
+        self.journal.complete_package(pkg)
+        return True
+
+    def _prepare_source(self, pkg):
+        """Creates the directory a package is built in.
 
         Args:
-            pkg (str): The name of the package to extract.
+            pkg (str): The name of the package to build.
 
         Returns:
-            bool: True if the source was extracted and entered, else False.
+            pathlib.Path: The unpacked source archive, or an empty directory
+                for a book page that has commands but nothing to download.
+
+        Raises:
+            BadArchiveError: If the archive cannot be unpacked.
+            OSError: If the directory cannot be created.
 
         """
-        urls = self.database[pkg][DbTypes.URL]
-        if not urls:
-            logging.error(colored(
-                f'No download URL recorded for "{pkg}" - skipping.', "red"))
-            return False
+        sources = self._sources_dir()
+        archive = self._source_archive(pkg)
+        if archive is None:
+            tree = sources / re.sub(r'[^\w.+-]+', '_', pkg)
+            rmtree(tree, ignore_errors=True)
+            tree.mkdir()
+            return tree
+        return extract_archive(sources / archive, sources)
 
-        archive = os.path.basename(urls[0])
-        if not os.path.isfile(archive):
-            logging.error(colored(
-                f'Source archive "{archive}" for {pkg} is missing - '
-                f'run with -d to download it first.', "red"))
-            return False
-
-        try:
-            if tarfile.is_tarfile(archive):
-                with tarfile.open(archive, 'r') as tar_ref:
-                    safe_extract(tar_ref)
-                    top_level = tar_ref.getnames()[0].split('/', 1)[0]
-                os.chdir(top_level)
-                return True
-
-            if zipfile.is_zipfile(archive):
-                with zipfile.ZipFile(archive, 'r') as zip_ref:
-                    zip_new_dir = os.path.splitext(archive)[0]
-                    zip_ref.extractall(zip_new_dir)
-                os.chdir(zip_new_dir)
-                return True
-        except (OSError, tarfile.TarError, zipfile.BadZipFile, IndexError) as exc:
-            logging.error(colored(f'Could not extract {archive}: {exc}', "red"))
-            return False
-
-        logging.error(colored(
-            f'"{archive}" is neither a tar nor a zip archive - skipping.', "red"))
-        return False
-
-    def _run_install_commands(self, pkg):
+    def _run_install_commands(self, pkg, source_tree):
         """Prompts for and runs each build command for pkg.
 
         Args:
             pkg (str): The name of the package being built.
+            source_tree (pathlib.Path): The directory the commands start in.
 
         Returns:
-            bool: True if every command the user chose to run succeeded.
+            int: How many commands were run.
+
+        Raises:
+            BuildFailed: If a command failed.
+            BuildQuit: If the user asked to stop.
 
         """
-        for command in self.list_commands(pkg):
-            answer = input(
-                f'Should I run \n"{command}"\n <Y/n/m (modify)/q (quit)> ').strip().lower()[:1]
+        self.check_pkg_status(pkg, kconf=True)
+        commands_run = 0
+        with BuildShell(source_tree) as shell:
+            for command in self.database[pkg][DbTypes.COMMANDS]:
+                answer = self._ask(command)
+                if answer == 'n':
+                    continue
+                if answer == 'q':
+                    raise BuildQuit
+                if answer == 'm':
+                    command = rlinput('Custom command to run: ', command)
+                    if not command.strip():
+                        continue
 
-            if answer == 'n':
-                continue
-            if answer == 'q':
-                logging.info(colored('Aborting this package.', "blue"))
-                return False
-            if answer == 'm':
-                command = rlinput('Custom command to run: ', command)
+                status = shell.run(command)
+                self.journal.record_command(pkg, command, status)
+                if status != 0:
+                    raise BuildFailed(f'command exited with status {status}')
+                commands_run += 1
+        return commands_run
 
-            status = run_cmd(command)
-            self.journal.record_command(pkg, command, status)
-            if status != 0:
-                return False
-        return True
+    @staticmethod
+    def _ask(command):
+        """Asks what to do with a build command until the answer is clear.
+
+        Args:
+            command (str): The command to ask about.
+
+        Returns:
+            str: 'y', 'n', 'm' or 'q'.
+
+        """
+        while True:
+            try:
+                answer = input(
+                    f'Should I run \n"{command}"\n <Y/n/m (modify)/q (quit)> ')
+            except EOFError:
+                return 'q'
+            answer = answer.strip().lower()[:1] or 'y'
+            if answer in 'ynmq':
+                return answer
+            logging.info(colored('Please answer y, n, m or q.', "yellow"))
+
+    @staticmethod
+    def _sources_dir():
+        """Returns the source cache as an absolute path, creating it if needed.
+
+        Returns:
+            pathlib.Path: The source cache.
+
+        """
+        return paths.ensure_sources_dir().absolute()
 
     def download_deps(self, dlist):
         """Downloads all urls in dlist (can be all urls or just some dependencies).
+
+        A file that cannot be downloaded does not stop the others.
 
         Args:
             dlist (list): A list of package dependencies to download.
 
         Returns:
-            None
-
-        Raises:
-            None
+            list: Names of the files that could not be downloaded.
 
         """
-        check_dir()
+        sources = self._sources_dir()
+        failed = []
         with Downloader() as fetcher:
             for pkg in dlist:
                 if pkg in EXCEPTIONS:
@@ -343,42 +551,138 @@ class Commands(object):
                     continue
 
                 self.check_pkg_status(pkg)
-                for filename, mirrors, hash_val in self._download_targets(pkg):
-                    result = fetcher.fetch(mirrors, filename, hash_val)
-                    if not result.ok:
+                for source in self._source_files(pkg):
+                    error = self._fetch(fetcher, source, sources)
+                    if error:
+                        failed.append(source.filename)
                         logging.error(colored(
-                            f'Failed to download {filename}: {result.error}', "red"))
+                            f'Failed to download {source.filename}: {error}', "red"))
+        return failed
 
-    def _download_targets(self, pkg):
-        """Groups a package's URLs into one download target per distinct file.
+    @staticmethod
+    def _fetch(fetcher, source, sources):
+        """Downloads one file, unless another process just did.
 
-        The database stores a flat URL list mixing the tarball, its patches and
-        any mirrors, but records a single MD5 sum -- for the tarball only. URLs
-        sharing a basename are mirrors of one file, so they are grouped and the
-        hash is looked up against the original index of the first occurrence.
+        Args:
+            fetcher (Downloader): The downloader to use.
+            source (SourceFile): The file to fetch.
+            sources (pathlib.Path): The source cache.
+
+        Returns:
+            str: Why the download failed, or None if the file is present.
+
+        """
+        # Two processes appending to one partial file would corrupt it.
+        with file_lock(sources / DOWNLOAD_LOCK_NAME):
+            try:
+                result = fetcher.fetch(
+                    source.mirrors, str(sources / source.filename), source.md5)
+            except ChecksumError as exc:
+                return str(exc)
+        return None if result.ok else result.error
+
+    def _source_files(self, pkg):
+        """Lists the files a package needs, one entry per distinct file.
+
+        The database stores a flat URL list mixing archives, patches, mirrors
+        and the odd web page. URLs sharing a basename are mirrors of one file.
+        MD5 sums are a separate list in the order the book gives them, which
+        has none for patches; only when there is one for every URL do the two
+        lists line up.
 
         Args:
             pkg (str): The package whose URLs are being grouped.
 
         Returns:
-            list: Tuples of (filename, mirror urls, expected hash or None).
+            list: SourceFile objects, in book order.
 
         """
         urls = self.database[pkg][DbTypes.URL]
         hashes = self.database[pkg][DbTypes.HASHES]
 
-        targets = {}
+        files = {}
         for index, url in enumerate(urls):
-            if not any(ext in url for ext in EXTENSIONS):
+            filename = os.path.basename(unquote(urlsplit(url).path))
+            if not self._is_source_file(pkg, filename):
                 continue
-            filename = os.path.basename(url)
-            if filename not in targets:
-                targets[filename] = (
-                    [], hashes[index] if index < len(hashes) else None)
-            targets[filename][0].append(url)
+            if filename not in files:
+                files[filename] = SourceFile(
+                    filename,
+                    md5=hashes[index] if len(hashes) == len(urls) else None)
+            files[filename].mirrors.append(url)
 
-        return [(name, mirrors, hash_val)
-                for name, (mirrors, hash_val) in targets.items()]
+        if len(hashes) != len(urls):
+            hashed = (source for source in files.values() if not source.is_patch)
+            for source, md5 in zip(hashed, hashes):
+                source.md5 = md5
+        return list(files.values())
+
+    def _is_source_file(self, pkg, filename):
+        """Tells files to download from links to web pages.
+
+        Args:
+            pkg (str): The package the link belongs to.
+            filename (str): The last path component of the link.
+
+        Returns:
+            bool: True if the name looks like an archive or a patch, or the
+                build commands use the file.
+
+        """
+        if filename in ('', '.', '..'):
+            return False
+        return ('.tar.' in filename
+                or any(ext in filename for ext in EXTENSIONS)
+                or self._is_used(pkg, filename))
+
+    def _is_used(self, pkg, filename):
+        """Reports whether the build commands of pkg refer to a cached file.
+
+        Args:
+            pkg (str): The package name.
+            filename (str): The name of the file.
+
+        Returns:
+            bool: True if a command mentions ../filename.
+
+        """
+        return any(f'../{filename}' in command
+                   for command in self.database[pkg][DbTypes.COMMANDS])
+
+    def _source_archive(self, pkg):
+        """Picks the archive a package is built from.
+
+        Args:
+            pkg (str): The package name.
+
+        Returns:
+            str: The first archive in book order, or the one built for this
+                machine where the book offers several. None if there is none.
+
+        """
+        archives = [source.filename for source in self._source_files(pkg)
+                    if not source.is_patch]
+        machine = platform.machine()
+        return next((name for name in archives if machine and machine in name),
+                    archives[0] if archives else None)
+
+    def _missing_sources(self, pkg):
+        """Lists the files a package cannot be built without that are absent.
+
+        Args:
+            pkg (str): The package name.
+
+        Returns:
+            list: Names of missing files. Extras no command refers to, such as
+                a documentation archive, are left out.
+
+        """
+        sources = self._sources_dir()
+        archive = self._source_archive(pkg)
+        return [source.filename for source in self._source_files(pkg)
+                if not (sources / source.filename).is_file()
+                and (source.filename == archive
+                     or self._is_used(pkg, source.filename))]
 
     def list_deps(self, pkg, rec=None, opt=None):
         """Lists all dependencies (can be required, recommended, and/or optional).

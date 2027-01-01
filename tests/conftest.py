@@ -1,6 +1,14 @@
 import pytest
 
+from blfs_manager import paths
 from blfs_manager.commands import Commands
+
+
+@pytest.fixture(autouse=True)
+def isolated_locations(tmp_path, monkeypatch):
+    """Keeps every test away from the real state and cache directories."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / 'isolated-state'))
+    monkeypatch.setenv(paths.CACHE_DIR_ENV, str(tmp_path / 'isolated-cache'))
 
 
 def entry(name, required=(), recommended=(), optional=(),
