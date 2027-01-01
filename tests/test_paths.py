@@ -1,5 +1,6 @@
 """Tests for state/cache location resolution, seeding and legacy migration."""
 
+import hashlib
 import os
 import stat
 
@@ -268,6 +269,32 @@ class TestEnsureDb:
         state.mkdir()
         (state / 'lfs-deps-11.3').write_text('{"local": {}}')
         assert paths.ensure_db().read_text() == '{"local": {}}'
+
+    def test_replaces_an_unmodified_copy_of_an_older_seed(
+            self, seeded_package, state_and_cache, monkeypatch):
+        old = b'{"old": {}}'
+        monkeypatch.setattr(paths, 'SUPERSEDED_SEEDS',
+                            {hashlib.sha256(old).hexdigest()})
+        state = state_and_cache[0]
+        state.mkdir()
+        (state / 'lfs-deps-11.3').write_bytes(old)
+        assert paths.ensure_db().read_text() == '{"A-1.0": {}}'
+
+    def test_keeps_a_superseded_seed_when_nothing_newer_ships(
+            self, tmp_path, state_and_cache, monkeypatch):
+        old = b'{"old": {}}'
+        monkeypatch.setattr(paths, 'SUPERSEDED_SEEDS',
+                            {hashlib.sha256(old).hexdigest()})
+        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path)
+        state = state_and_cache[0]
+        state.mkdir()
+        (state / 'lfs-deps-11.3').write_bytes(old)
+        assert paths.ensure_db().read_bytes() == old
+
+    def test_shipped_databases_are_not_superseded(self):
+        for path in paths.packaged_db_paths():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            assert digest not in paths.SUPERSEDED_SEEDS
 
     def test_is_idempotent(self, seeded_package, state_and_cache):
         first = paths.ensure_db()

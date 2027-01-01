@@ -18,6 +18,7 @@ Resolution order:
     3. XDG fallbacks for an unprivileged run.
 """
 
+import hashlib
 import logging
 import os
 import shutil
@@ -37,6 +38,12 @@ SOURCES_DIRNAME = 'sources'
 
 DB_GLOB = f'{DB_PREFIX}*'
 DEFAULT_DB_FILENAME = Book.parse(DEFAULT_BOOK).db_filename
+# SHA-256 of databases shipped by earlier releases. They pair some MD5 sums with
+# the wrong download, so an untouched copy is replaced on upgrade.
+SUPERSEDED_SEEDS = {
+    'baf07f777a55fd47c277f187778c16094cde2f78eae48a16c880ca6bf829a983',
+    '3f0bfcb2759c5c9b8269c940510753c8784797f5691450f6fd2effcf1225a2ea',
+}
 INSTALLED_LOG_NAME = '.installed_log'
 JOURNAL_NAME = 'build.jsonl'
 LEGACY_SOURCES_DIRNAME = 'blfs_sources'
@@ -286,9 +293,25 @@ def ensure_sources_dir():
     return ensure_writable(sources_dir())
 
 
+def _is_superseded(database):
+    """
+    Report whether a database is an unmodified copy of an older shipped one.
+
+    Args:
+        database (pathlib.Path): The database to check.
+
+    Returns:
+        bool: True when it can be replaced without losing anything.
+    """
+    digest = hashlib.sha256(database.read_bytes()).hexdigest()
+    return digest in SUPERSEDED_SEEDS
+
+
 def ensure_db(book=None, seed=True):
     """
     Return the writable database path, seeding it from the packaged copy.
+
+    An unmodified copy of a database shipped by an older release is replaced.
 
     A fresh install would otherwise scrape the whole book on first run. When
     no seed shipped, the returned path simply does not exist and the caller is
@@ -308,10 +331,10 @@ def ensure_db(book=None, seed=True):
             writable.
     """
     target = db_path(book)
-    if target.exists():
+    source = packaged_db_path(book) if seed else None
+    if target.exists() and not (source and _is_superseded(target)):
         return target
 
-    source = packaged_db_path(book) if seed else None
     if source is None:
         logging.debug('No packaged database available - %s must be scraped.',
                       target)
