@@ -12,15 +12,24 @@ Behaviour these tests pin down, where the module had a choice:
 * A server that ignores `Range` and answers 200 causes a clean restart from
   byte zero; a server answering 416 (partial file at or past the resource
   size) causes the partial file to be dropped and the request retried once.
+* A mirror whose file fails the check is treated like a mirror that is down:
+  the next one is tried, and ChecksumError is raised only when none is left.
+* A file without a usable sum is never resumed, because nothing could detect
+  that the two halves do not belong together.
 * A failed transfer keeps its `.part` file so the next attempt can resume,
   but never renames it into place.
 """
 
+import gzip
 import hashlib
+import io
 import os
+import urllib.request
+from types import SimpleNamespace
 
 import pytest
 import requests
+import urllib3
 
 from blfs_manager.downloader import (
     ChecksumError,
@@ -44,6 +53,7 @@ class FakeResponse:
         self.status_code = status_code
         self.headers = headers if headers is not None else {
             'Content-Length': str(len(body))}
+        self.raw = SimpleNamespace(headers=dict(self.headers))
         self.closed = False
         self.chunk_sizes = []
 
@@ -178,6 +188,35 @@ def test_checksum_mismatch_deletes_file_and_raises(dest):
 
     assert not os.path.exists(dest)
     assert not os.path.exists(f'{dest}.part')
+
+
+def test_corrupt_mirror_falls_through_to_the_next(dest):
+    session = session_by_url({
+        TARBALL: FakeResponse(b'<html>moved</html>'),
+        MIRROR: FakeResponse(BODY),
+    })
+
+    result = Downloader(session=session).fetch([TARBALL, MIRROR], dest, BODY_MD5)
+
+    assert result.ok and result.verified and result.url == MIRROR
+
+
+def test_checksum_mismatch_is_raised_even_if_a_later_mirror_is_down(dest):
+    session = session_by_url({
+        TARBALL: FakeResponse(b'<html>moved</html>'),
+        MIRROR: requests.ConnectionError('no route to host'),
+    })
+
+    with pytest.raises(ChecksumError, match='does not match'):
+        Downloader(session=session).fetch([TARBALL, MIRROR], dest, BODY_MD5)
+
+
+def test_large_file_is_verified(dest):
+    body = b'x' * (4 * 1024 * 1024 + 7)
+    result = Downloader(session=session_for(FakeResponse(body))).fetch(
+        [TARBALL], dest, hashlib.md5(body).hexdigest())
+
+    assert result.verified
 
 
 def test_absent_hash_skips_verification(dest):
@@ -352,6 +391,104 @@ def test_interrupted_transfer_is_completed_by_a_second_call(dest):
     assert second.status == DownloadStatus.DOWNLOADED
     assert second.resumed is True
     assert open(dest, 'rb').read() == BODY
+
+
+def test_resuming_onto_the_wrong_partial_restarts_from_scratch(dest):
+    with open(f'{dest}.part', 'wb') as handle:
+        handle.write(b'0123456789')
+    session = session_for(FakeResponse(BODY[10:], status_code=206),
+                          FakeResponse(BODY))
+
+    result = Downloader(session=session).fetch([TARBALL], dest, BODY_MD5)
+
+    assert session.ranges == ['bytes=10-', None]
+    assert result.verified and not result.resumed
+    assert open(dest, 'rb').read() == BODY
+
+
+def test_a_partial_without_a_usable_hash_is_not_resumed(dest):
+    with open(f'{dest}.part', 'wb') as handle:
+        handle.write(b'0123456789')
+    session = session_for(FakeResponse(BODY))
+
+    Downloader(session=session).fetch([TARBALL], dest, None)
+
+    assert session.ranges == [None]
+    assert open(dest, 'rb').read() == BODY
+
+
+def test_a_body_shorter_than_announced_is_a_failure(dest):
+    response = FakeResponse(BODY[:10], headers={'Content-Length': str(len(BODY))})
+
+    result = Downloader(session=session_for(response)).fetch([TARBALL], dest, None)
+
+    assert result.status == DownloadStatus.FAILED
+    assert not os.path.exists(dest)
+
+
+# --- content encoding ------------------------------------------------------
+
+def test_a_gzipped_tarball_is_stored_as_served(dest):
+    """Servers that label a .tar.gz `Content-Encoding: gzip` are common.
+
+    requests would transparently decompress it, and the sum is of the
+    compressed file.
+    """
+    body = gzip.compress(BODY)
+    response = requests.Response()
+    response.status_code = 200
+    response.raw = urllib3.HTTPResponse(
+        body=io.BytesIO(body), preload_content=False,
+        headers={'Content-Encoding': 'gzip', 'Content-Length': str(len(body))})
+    response.headers.update(response.raw.headers)
+    session = session_for(response)
+
+    result = Downloader(session=session).fetch(
+        [TARBALL], dest, hashlib.md5(body).hexdigest())
+
+    assert result.verified
+    assert open(dest, 'rb').read() == body
+    assert session.calls[0]['headers']['Accept-Encoding'] == 'identity'
+
+
+# --- FTP -------------------------------------------------------------------
+
+def ftp_opener(body, length=None):
+    calls = []
+
+    def urlopen(url, timeout=None):
+        calls.append((url, timeout))
+        response = io.BytesIO(body)
+        response.headers = {'Content-Length': str(
+            len(body) if length is None else length)}
+        return response
+    return urlopen, calls
+
+
+def test_ftp_urls_are_supported(dest, monkeypatch):
+    """GLU has no other URL in the book database; requests cannot do FTP."""
+    urlopen, calls = ftp_opener(BODY)
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
+    session = session_for()
+
+    result = Downloader(session=session, timeout=(3, 7)).fetch(
+        ['ftp://example.invalid/glu-9.0.2.tar.xz'], dest, BODY_MD5)
+
+    assert result.ok and result.verified
+    assert calls == [('ftp://example.invalid/glu-9.0.2.tar.xz', 7)]
+    assert session.calls == []
+    assert open(dest, 'rb').read() == BODY
+
+
+def test_truncated_ftp_transfer_is_a_failure(dest, monkeypatch):
+    urlopen, _ = ftp_opener(BODY, length=len(BODY) + 1)
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
+
+    result = Downloader(session=session_for()).fetch(
+        ['ftp://example.invalid/glu-9.0.2.tar.xz'], dest, None)
+
+    assert result.status == DownloadStatus.FAILED
+    assert not os.path.exists(dest)
 
 
 # --- mirrors and failures --------------------------------------------------

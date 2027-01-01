@@ -50,9 +50,9 @@ Note: It is recommended to follow along the installation process in the BLFS boo
 
   -l PACKAGE, --list PACKAGE        Lists all of the dependencies for a given BLFS package in order of installation.
 
-  -o, --optional                    List/download optional packages.
+  -o, --optional                    List, download or build optional dependencies too.
 
-  -r, --recommended                 List/download recommended packages.
+  -r, --recommended                 List, download or build recommended dependencies too.
 
   -s PACKAGE, --search PACKAGE      Search for a given package.
   --book-version VERSION            BLFS edition to use, e.g. 12.4, 12.4-systemd or svn.
@@ -106,7 +106,8 @@ migrated automatically the first time you run a 1.1+ version.
 A build queue can be dozens of packages deep and take hours. If it is
 interrupted -- Ctrl+C, a failed command, a crash -- `blfs-pm --resume` picks
 up at the package that was in progress or failed, skipping everything already
-completed. `blfs-pm --history` shows recent build attempts and their outcome.
+completed. A build stops at the first package that fails, because later ones may
+depend on it. `blfs-pm --history` shows recent build attempts and their outcome.
 
 
 ## Contributers: 

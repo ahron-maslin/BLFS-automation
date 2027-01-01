@@ -32,9 +32,9 @@ def main():
     parser.add_argument(
         '-l', '--list', help='Lists all of the dependencies for a given BLFS package in order of installation.\n', metavar='PACKAGE', default=False)
     parser.add_argument('-o', '--optional',
-                        help='List/download optional packages.\n', action='store_true')
+                        help='List, download or build optional dependencies too.\n', action='store_true')
     parser.add_argument('-r', '--recommended',
-                        help='List/download recommended packages.\n', action='store_true')
+                        help='List, download or build recommended dependencies too.\n', action='store_true')
     parser.add_argument('-s', '--search', help='Search for a given package. (Case insensitive)\n', metavar='PACKAGE')
     parser.add_argument('--book-version', metavar='VERSION',
                         help='BLFS edition to use, e.g. 12.4, 12.4-systemd or svn. Defaults to the one '
@@ -68,24 +68,29 @@ def main():
     action = Commands(db, installed, book=book.name)
     signal.signal(signal.SIGINT, action.cleanup)
 
+    failed = []
     try:
         if args.history:
             action.journal.print_history()
         elif args.resume:
             action.build_pkg(None, args.force, resume=True)
         elif args.download:
-            action.download_deps(action.list_deps(
+            failed = action.download_deps(action.list_deps(
                 args.download, args.recommended, args.optional))
         elif args.list:
             print_deps(action.list_deps(args.list, args.recommended, args.optional))
         elif args.commands:
             print_commands(action.list_commands(args.commands), args.commands)
         elif args.all:
-            action.download_deps(list(db))
+            failed = action.download_deps(list(db))
         elif args.build:
-            action.build_pkg(args.build, args.force)
+            action.build_pkg(args.build, args.force,
+                             rec=args.recommended, opt=args.optional)
         elif args.search:
             action.search(args.search)
     finally:
         # Persist progress even when a build aborts partway through.
         action.write_installed_log()
+
+    if failed:
+        raise SystemExit(1)

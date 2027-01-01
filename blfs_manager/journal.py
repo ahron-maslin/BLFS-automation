@@ -8,7 +8,12 @@ and what is left".
 Each event is a single JSON object on its own line, written with one ``write()``
 syscall to a file opened ``O_APPEND`` and ``fsync``ed immediately. Power loss or
 ``SIGKILL`` can therefore only ever damage the final line, and the reader skips
-unparsable lines instead of failing.
+unparsable lines instead of failing. The next write starts a fresh line, so a
+damaged line never swallows the event after it.
+
+A queue stays resumable until it completes without failures: an aborted or
+failed queue can be picked up again. Starting a new queue for the same target
+supersedes the older one.
 
 Event schema (every event carries these)::
 
@@ -19,7 +24,7 @@ Event schema (every event carries these)::
 
 Per-phase fields::
 
-    queue_started      target, queue[], metadata{}
+    queue_started      target, queue[], metadata{book}
     queue_resumed      target, remaining
     package_started    package
     package_extracted  package, directory
@@ -40,9 +45,11 @@ Resuming a build::
             ...
 """
 
+import fcntl
 import json
 import logging
 import os
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,14 +80,11 @@ class Phase:
 
 TERMINAL_QUEUE_PHASES = frozenset({Phase.QUEUE_COMPLETED, Phase.QUEUE_ABORTED})
 
+QUEUE_PHASES = TERMINAL_QUEUE_PHASES | {Phase.QUEUE_STARTED, Phase.QUEUE_RESUMED}
+
 # Phases that must survive rotation for --resume to keep working. Command and
 # extraction events are history only, so rotation may drop them.
-RESUME_PHASES = frozenset({
-    Phase.QUEUE_STARTED,
-    Phase.QUEUE_RESUMED,
-    Phase.PACKAGE_COMPLETED,
-    Phase.PACKAGE_SKIPPED,
-})
+RESUME_PHASES = QUEUE_PHASES | {Phase.PACKAGE_COMPLETED, Phase.PACKAGE_SKIPPED}
 
 OUTCOME_COMPLETED = 'completed'
 OUTCOME_FAILED = 'failed'
@@ -141,6 +145,8 @@ class ResumeState:
         failed (str): Package whose build failed, if any.
         started_at (str): Timestamp of the queue_started event.
         last_event_at (str): Timestamp of the most recent event for this queue.
+        book (str): Book edition the queue was resolved against, or None if it
+            was not recorded.
 
     """
 
@@ -153,6 +159,7 @@ class ResumeState:
     failed: str = None
     started_at: str = None
     last_event_at: str = None
+    book: str = None
 
     @property
     def remaining(self):
@@ -244,7 +251,7 @@ class BuildJournal(object):
         self.max_bytes = max_bytes
         self.backup_count = max(0, backup_count)
         self._queue_id = None
-        self._rotating = False
+        self._writing = False
 
     @property
     def active_queue_id(self):
@@ -274,7 +281,8 @@ class BuildJournal(object):
         Args:
             target (str): The package the user asked to build.
             queue (iterable): The resolved build order.
-            metadata (dict): Optional extra context (flags, book version).
+            metadata (dict): Optional extra context. 'book' holds the book
+                edition and is exposed on ResumeState.
 
         Returns:
             str: The identifier of the new queue.
@@ -399,7 +407,10 @@ class BuildJournal(object):
         return self._append(Phase.PACKAGE_SKIPPED, package=pkg, reason=reason)
 
     def complete_queue(self, status=None):
-        """Records that the active queue reached its end.
+        """Records that the active queue ended without being interrupted.
+
+        A queue that ended because a package failed is closed this way too; it
+        is recorded as failed and stays resumable.
 
         Args:
             status (str): Overridden outcome. When omitted it is derived from
@@ -476,31 +487,15 @@ class BuildJournal(object):
             yield from self._read_file(path)
 
     def resume_state(self):
-        """Returns the state of the most recent unfinished build queue.
+        """Returns the state of the most recent resumable build queue.
 
         Returns:
             ResumeState: The queue to resume, or None if every recorded queue
-            reached a terminal event (or none was ever recorded).
+            completed or was superseded (or none was ever recorded).
 
         """
-        groups = self._queue_groups(self.iter_events())
-
-        for queue_id in reversed(list(groups)):
-            group = groups[queue_id]
-            if any(event['event'] in TERMINAL_QUEUE_PHASES for event in group):
-                continue
-
-            start = next(
-                (e for e in group if e['event'] == Phase.QUEUE_STARTED), None)
-            if start is None or not isinstance(start.get('queue'), list):
-                # A queue whose start event was lost to a truncated write
-                # cannot be replayed; treat it as unresumable rather than
-                # guessing at a build order.
-                continue
-
-            return self._state_from_group(queue_id, group, start)
-
-        return None
+        resumable = self._resumable_groups()
+        return self._state_from_group(*resumable[-1]) if resumable else None
 
     def history(self, limit=10, include_rotated=False):
         """Summarises recorded builds, most recent first.
@@ -517,8 +512,7 @@ class BuildJournal(object):
         summaries = []
 
         for queue_id, group in groups.items():
-            start = next(
-                (e for e in group if e['event'] == Phase.QUEUE_STARTED), None)
+            start = self._start_event(group)
             if start is None:
                 continue
             summaries.append(self._summarise(queue_id, group, start))
@@ -607,10 +601,21 @@ class BuildJournal(object):
             bool: True if the event reached the disk.
 
         """
-        if not self._rotating:
-            self._maybe_rotate()
-        payload = (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
-        return self._write_line(payload)
+        self._maybe_rotate()
+        return self._write_line(self._encode(event))
+
+    @staticmethod
+    def _encode(event):
+        """Serialises one event as a complete journal line.
+
+        Args:
+            event (dict): The event to serialise.
+
+        Returns:
+            bytes: The UTF-8 encoded line, newline included.
+
+        """
+        return (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
 
     def _write_line(self, payload):
         """Appends raw bytes with a single write syscall, then fsyncs.
@@ -628,12 +633,25 @@ class BuildJournal(object):
 
         """
         created = not self.path.exists()
+        # A signal handler may record an event while this very method is
+        # interrupted; waiting for its own lock would never end.
+        nested, self._writing = self._writing, True
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             handle = os.open(
-                self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+                self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
             try:
-                os.write(handle, payload)
+                # Without the lock, another writer's half-finished line would
+                # look like one that was cut off.
+                if not nested:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                size = os.fstat(handle).st_size
+                if size and os.pread(handle, 1, size - 1) != b'\n':
+                    payload = b'\n' + payload
+                written = os.write(handle, payload)
+                if written != len(payload):
+                    raise OSError(
+                        f'only {written} of {len(payload)} bytes written')
                 os.fsync(handle)
             finally:
                 os.close(handle)
@@ -642,6 +660,8 @@ class BuildJournal(object):
                 f'Could not write build journal {self.path} ({exc}) - '
                 f'resume information will be incomplete.', 'red'))
             return False
+        finally:
+            self._writing = nested
 
         if created:
             self._sync_directory()
@@ -737,6 +757,64 @@ class BuildJournal(object):
                 groups.setdefault(queue_id, []).append(event)
         return groups
 
+    def _resumable_groups(self):
+        """Finds the recorded queues that can still be resumed.
+
+        Returns:
+            list: Tuples of (queue_id, events, queue_started event), in the
+            order the queues were started. A queue whose start event was lost
+            to a truncated write is left out rather than guessing at its build
+            order, and so is one whose target was queued again later.
+
+        """
+        groups = self._queue_groups(self.iter_events())
+        resumable = []
+        superseded = set()
+        for queue_id, group in reversed(groups.items()):
+            start = self._start_event(group)
+            if start is None or not isinstance(start.get('queue'), list):
+                continue
+            target = start.get('target')
+            outcome, _ = self._queue_outcome(group)
+            if target not in superseded and outcome != OUTCOME_COMPLETED:
+                resumable.append((queue_id, group, start))
+            superseded.add(target)
+        return resumable[::-1]
+
+    @staticmethod
+    def _start_event(group):
+        """Returns a queue's queue_started event.
+
+        Args:
+            group (list): Events belonging to one queue.
+
+        Returns:
+            dict: The event, or None if it was lost.
+
+        """
+        return next(
+            (e for e in group if e['event'] == Phase.QUEUE_STARTED), None)
+
+    def _queue_outcome(self, group):
+        """Works out how a queue ended, ignoring endings it was resumed from.
+
+        Args:
+            group (list): Events belonging to one queue, in order.
+
+        Returns:
+            tuple: (one of OUTCOME_*, the event that ended the queue or None).
+
+        """
+        last = next((event for event in reversed(group)
+                     if event['event'] in QUEUE_PHASES), None)
+        if last is None or last['event'] not in TERMINAL_QUEUE_PHASES:
+            return OUTCOME_UNFINISHED, None
+        if last['event'] == Phase.QUEUE_ABORTED:
+            return OUTCOME_ABORTED, last
+        failed = self._package_outcomes(group)[2]
+        return (last.get('status')
+                or (OUTCOME_FAILED if failed else OUTCOME_COMPLETED)), last
+
     def _current_group(self):
         """Returns the recorded events of the active queue.
 
@@ -758,31 +836,22 @@ class BuildJournal(object):
             tuple: (completed, skipped, failed) lists of package names.
 
         """
-        completed, skipped, failed = [], [], []
-
+        settled = (Phase.PACKAGE_COMPLETED, Phase.PACKAGE_SKIPPED,
+                   Phase.PACKAGE_FAILED)
+        outcomes = {}
         for event in group:
             phase = event['event']
             pkg = event.get('package')
-            if not isinstance(pkg, str):
+            if phase not in settled or not isinstance(pkg, str):
                 continue
+            if (phase == Phase.PACKAGE_SKIPPED
+                    and outcomes.get(pkg) == Phase.PACKAGE_COMPLETED):
+                continue
+            outcomes.pop(pkg, None)
+            outcomes[pkg] = phase
 
-            if phase == Phase.PACKAGE_COMPLETED:
-                if pkg in skipped:
-                    skipped.remove(pkg)
-                if pkg in failed:
-                    failed.remove(pkg)
-                if pkg not in completed:
-                    completed.append(pkg)
-            elif phase == Phase.PACKAGE_SKIPPED:
-                if pkg not in completed and pkg not in skipped:
-                    skipped.append(pkg)
-            elif phase == Phase.PACKAGE_FAILED:
-                if pkg in completed:
-                    completed.remove(pkg)
-                if pkg not in failed:
-                    failed.append(pkg)
-
-        return completed, skipped, failed
+        return tuple([pkg for pkg, outcome in outcomes.items() if outcome == phase]
+                     for phase in settled)
 
     def _state_from_group(self, queue_id, group, start):
         """Builds a ResumeState from one queue's events.
@@ -808,6 +877,9 @@ class BuildJournal(object):
                            Phase.PACKAGE_FAILED) and pkg == in_progress:
                 in_progress = None
 
+        metadata = start.get('metadata')
+        book = metadata.get('book') if isinstance(metadata, dict) else None
+
         return ResumeState(
             queue_id=queue_id,
             target=start.get('target'),
@@ -818,6 +890,7 @@ class BuildJournal(object):
             failed=failed[-1] if failed else None,
             started_at=start.get('ts'),
             last_event_at=group[-1].get('ts'),
+            book=book,
         )
 
     def _summarise(self, queue_id, group, start):
@@ -833,22 +906,8 @@ class BuildJournal(object):
 
         """
         completed, skipped, failed = self._package_outcomes(group)
-        terminal = next((event for event in reversed(group)
-                         if event['event'] in TERMINAL_QUEUE_PHASES), None)
-
-        if terminal is None:
-            outcome = OUTCOME_UNFINISHED
-            finished_at = None
-            reason = None
-        elif terminal['event'] == Phase.QUEUE_ABORTED:
-            outcome = OUTCOME_ABORTED
-            finished_at = terminal.get('ts')
-            reason = terminal.get('reason')
-        else:
-            outcome = terminal.get('status') or (
-                OUTCOME_FAILED if failed else OUTCOME_COMPLETED)
-            finished_at = terminal.get('ts')
-            reason = None
+        outcome, ending = self._queue_outcome(group)
+        finished_at = ending.get('ts') if ending else None
 
         started = parse_timestamp(start.get('ts'))
         finished = parse_timestamp(finished_at)
@@ -860,14 +919,14 @@ class BuildJournal(object):
             queue_id=queue_id,
             target=start.get('target'),
             outcome=outcome,
-            queued=len(start.get('queue', [])),
+            queued=len(start.get('queue') or []),
             completed=completed,
             skipped=skipped,
             failed=failed,
             started_at=start.get('ts'),
             finished_at=finished_at,
             duration_seconds=duration,
-            reason=reason,
+            reason=ending.get('reason') if ending else None,
         )
 
     def _maybe_rotate(self):
@@ -886,77 +945,64 @@ class BuildJournal(object):
         if size < self.max_bytes:
             return False
 
-        # Read the unfinished queue before the file moves out from under us:
-        # rotation must never be the reason a build cannot be resumed.
-        groups = self._queue_groups(self.iter_events())
-        carried = self._carryover_events(groups)
-
-        if not self._rotate_files():
+        # The new journal is complete on disk before it replaces the old one,
+        # so there is no moment at which a crash loses a resumable queue.
+        carried = b''.join(
+            self._encode(event) for event in self._carryover_events())
+        if len(carried) >= size:
             return False
 
-        if carried:
-            self._rotating = True
-            try:
-                for event in carried:
-                    self._write_event(event)
-            finally:
-                self._rotating = False
+        fresh = Path(f'{self.path}.new')
+        try:
+            with open(fresh, 'wb') as handle:
+                handle.write(carried)
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._keep_backup()
+            os.replace(fresh, self.path)
+        except OSError as exc:
+            logging.error(colored(
+                f'Could not rotate build journal {self.path}: {exc}', 'red'))
+            return False
+        self._sync_directory()
         return True
 
-    def _carryover_events(self, groups):
+    def _carryover_events(self):
         """Returns the events that must be copied into the rotated journal.
 
         Only the events --resume depends on are carried, so a long build
         cannot defeat rotation by growing its own carry-over without bound.
 
-        Args:
-            groups (dict): queue_id -> events, as returned by _queue_groups().
-
         Returns:
             list: Events to re-write, in their original order.
 
         """
-        for queue_id in reversed(list(groups)):
-            group = groups[queue_id]
-            if any(event['event'] in TERMINAL_QUEUE_PHASES for event in group):
-                continue
-            start = next(
-                (e for e in group if e['event'] == Phase.QUEUE_STARTED), None)
-            if start is None:
-                continue
-
+        carried = []
+        for queue_id, group, start in self._resumable_groups():
             state = self._state_from_group(queue_id, group, start)
             tail = {pkg for pkg in (state.in_progress, state.failed) if pkg}
-            carried = []
             for event in group:
                 phase = event['event']
                 if phase in RESUME_PHASES or (
                         phase in (Phase.PACKAGE_STARTED, Phase.PACKAGE_FAILED)
                         and event.get('package') in tail):
                     carried.append(dict(event, carried=True))
-            return carried
+        return carried
 
-        return []
-
-    def _rotate_files(self):
-        """Shifts the journal and its backups one slot along.
+    def _keep_backup(self):
+        """Shifts the backups one slot along and copies the journal to slot 1.
 
         Returns:
-            bool: True if the active journal was moved or removed.
+            None
+
+        Raises:
+            OSError: If a backup cannot be moved or written.
 
         """
-        try:
-            if self.backup_count == 0:
-                self.path.unlink()
-                return True
-
-            for index in range(self.backup_count - 1, 0, -1):
-                source = Path(f'{self.path}.{index}')
-                if source.is_file():
-                    os.replace(source, Path(f'{self.path}.{index + 1}'))
-            os.replace(self.path, Path(f'{self.path}.1'))
-            return True
-        except OSError as exc:
-            logging.error(colored(
-                f'Could not rotate build journal {self.path}: {exc}', 'red'))
-            return False
+        if self.backup_count == 0:
+            return
+        for index in range(self.backup_count - 1, 0, -1):
+            source = Path(f'{self.path}.{index}')
+            if source.is_file():
+                os.replace(source, Path(f'{self.path}.{index + 1}'))
+        shutil.copyfile(self.path, f'{self.path}.1')

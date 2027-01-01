@@ -12,6 +12,8 @@ class FakeJournal:
 
 class FakeCommands:
     created = []
+    builds = []
+    failed_downloads = []
 
     def __init__(self, database, installed, journal=None, book=None):
         self.journal = FakeJournal()
@@ -21,6 +23,15 @@ class FakeCommands:
     def search(self, pkg):
         pass
 
+    def list_deps(self, pkg, rec=None, opt=None):
+        return [pkg]
+
+    def download_deps(self, dlist):
+        return list(FakeCommands.failed_downloads)
+
+    def build_pkg(self, pkg, force=None, resume=False, rec=None, opt=None):
+        FakeCommands.builds.append((pkg, rec, opt))
+
     def write_installed_log(self):
         pass
 
@@ -29,6 +40,8 @@ class FakeCommands:
 def run(monkeypatch, tmp_path):
     loads = []
     FakeCommands.created = []
+    FakeCommands.builds = []
+    FakeCommands.failed_downloads = []
     monkeypatch.setattr(book_module, 'LFS_RELEASE_PATH', tmp_path / 'lfs-release')
     monkeypatch.setattr(blfspm.paths, 'preflight', lambda: None)
     monkeypatch.setattr(blfspm, 'load_installed_log', lambda: [])
@@ -78,3 +91,17 @@ def test_invalid_book_version_is_a_usage_error(run, capsys):
         run('-s', 'zlib', '--book-version', 'stable')
     assert excinfo.value.code == 2
     assert '12.4-systemd' in capsys.readouterr().err
+
+
+def test_build_includes_recommended_and_optional_dependencies(run):
+    run('-b', 'zlib', '-r', '-o')
+    assert FakeCommands.builds == [('zlib', True, True)]
+
+
+@pytest.mark.parametrize('argv', [('-d', 'zlib'), ('-a',)])
+def test_failed_downloads_set_the_exit_status(run, argv):
+    run(*argv)
+    FakeCommands.failed_downloads = ['zlib.tar.xz']
+    with pytest.raises(SystemExit) as excinfo:
+        run(*argv)
+    assert excinfo.value.code == 1

@@ -6,13 +6,18 @@ no TLS-verification control, no timeout, no resume and no mirror handling.
 Every transfer streams to a sibling `<name>.part` file and is renamed into
 place only after the bytes are on disk, so an interrupted download can never be
 mistaken for a complete archive. A leftover `.part` is resumed with an HTTP
-`Range` request where the server supports it.
+`Range` request where the server supports it and a checksum can confirm that
+the halves belong together.
+
+`requests` does not speak FTP, but the book lists a few sources nowhere else,
+so `ftp://` URLs go through `urllib` instead.
 """
 
 import hashlib
 import logging
 import os
 import re
+import urllib.request
 from dataclasses import dataclass
 
 import requests
@@ -28,7 +33,7 @@ MD5_RE = re.compile(r'[0-9a-fA-F]{32}')
 
 
 class DownloadError(OSError):
-    """Raised when a file could not be retrieved from any candidate URL."""
+    """Raised when a transfer ended without delivering the whole file."""
 
 
 class ChecksumError(OSError):
@@ -177,6 +182,8 @@ class Downloader:
         self.resume = resume
         self.verify_tls = verify_tls
         self.headers = dict(headers) if headers else dict(HEADERS)
+        # Archives must arrive as the bytes the checksum was taken of.
+        self.headers.setdefault('Accept-Encoding', 'identity')
         self.progress = progress
 
     def __enter__(self):
@@ -213,8 +220,9 @@ class Downloader:
             DownloadResult: What happened, and why if it failed.
 
         Raises:
-            ChecksumError: If a freshly downloaded file does not match a
-                usable recorded MD5 sum.
+            ChecksumError: If no candidate URL delivered a good file and at
+                least one delivered a file that does not match the recorded
+                MD5 sum.
 
         """
         candidates = [urls] if isinstance(urls, str) else [u for u in (urls or [])]
@@ -232,18 +240,23 @@ class Downloader:
 
         self._ensure_parent(destination)
         part_path = f'{destination}{PART_SUFFIX}'
+        if not is_usable_hash(expected_hash):
+            self._discard_partial(part_path)
         failures = []
+        mismatch = None
 
         for url in candidates:
             logging.info(colored(f'Downloading: {url}', 'green'))
             try:
-                written, resumed = self._fetch_one(url, destination, part_path)
+                written, resumed, verified = self._fetch_verified(
+                    url, destination, part_path, expected_hash)
             except (requests.RequestException, OSError) as exc:
+                if isinstance(exc, ChecksumError):
+                    mismatch = exc
                 failures.append(f'{url}: {exc}')
                 logging.error(colored(f'Failed to download {url}: {exc}', 'red'))
                 continue
 
-            verified = verify_file(destination, expected_hash)
             logging.info(colored(f'Successfully downloaded {name}', 'green'))
             return DownloadResult(destination, DownloadStatus.DOWNLOADED,
                                   url=url, bytes_written=written,
@@ -252,6 +265,8 @@ class Downloader:
         error = '; '.join(failures)
         logging.error(colored(
             f'All {len(candidates)} source URLs failed for {name}.', 'red'))
+        if mismatch is not None:
+            raise mismatch
         return DownloadResult(destination, DownloadStatus.FAILED, error=error)
 
     def _reuse_cached(self, destination, expected_hash):
@@ -284,6 +299,40 @@ class Downloader:
         return DownloadResult(destination, DownloadStatus.CACHED,
                               verified=verified)
 
+    def _fetch_verified(self, url, destination, part_path, expected_hash):
+        """Fetches a single URL and checks the result.
+
+        A resumed transfer that fails its check is repeated from the start
+        once: the leftover partial file may have been the corrupt half.
+
+        Args:
+            url (str): The URL to request.
+            destination (str): Path the finished file should end up at.
+            part_path (str): Path of the partial file backing the transfer.
+            expected_hash (str | None): The MD5 sum recorded for the file.
+
+        Returns:
+            tuple: (bytes written this call, whether the transfer resumed,
+                whether the MD5 sum was checked).
+
+        Raises:
+            requests.RequestException: On any transport or HTTP error.
+            ChecksumError: If the file does not match a usable recorded sum.
+            OSError: If the file cannot be written or arrived incomplete.
+
+        """
+        written, resumed = self._fetch_one(url, destination, part_path)
+        try:
+            return written, resumed, verify_file(destination, expected_hash)
+        except ChecksumError:
+            if not resumed:
+                raise
+        logging.warning(colored(
+            f'The resumed download of {url} is corrupt - '
+            f'restarting from the beginning.', 'yellow'))
+        again, _ = self._fetch_one(url, destination, part_path)
+        return written + again, False, verify_file(destination, expected_hash)
+
     def _fetch_one(self, url, destination, part_path):
         """Streams a single URL into place, resuming where possible.
 
@@ -297,9 +346,13 @@ class Downloader:
 
         Raises:
             requests.RequestException: On any transport or HTTP error.
-            OSError: If the partial file cannot be written or renamed.
+            OSError: If the partial file cannot be written or renamed, or the
+                body ended early.
 
         """
+        if url.lower().startswith('ftp://'):
+            return self._fetch_ftp(url, destination, part_path), False
+
         offset = self._resume_offset(part_path)
         response = self._request(url, offset)
 
@@ -322,22 +375,70 @@ class Downloader:
                 f'restarting from the beginning.', 'yellow'))
             offset = 0
 
-        resumed = offset > 0
-        total = self._total_size(response, offset)
-        written = 0
+        # requests undoes a Content-Encoding even when none was asked for, and
+        # some servers label every .tar.gz as gzip-encoded.
+        response.raw.headers.pop('Content-Encoding', None)
 
         with response:
-            with open(part_path, 'ab' if resumed else 'wb') as handle:
-                for chunk in response.iter_content(chunk_size=self.chunk_size):
-                    if not chunk:
-                        continue
-                    handle.write(chunk)
-                    written += len(chunk)
-                    if self.progress:
-                        self.progress(offset + written, total)
+            written = self._store(
+                response.iter_content(chunk_size=self.chunk_size), destination,
+                part_path, offset, self._total_size(response, offset))
+        return written, offset > 0
 
+    def _fetch_ftp(self, url, destination, part_path):
+        """Streams a single FTP URL into place, always from the beginning.
+
+        Args:
+            url (str): The ftp:// URL to request.
+            destination (str): Path the finished file should end up at.
+            part_path (str): Path of the partial file backing the transfer.
+
+        Returns:
+            int: Bytes written.
+
+        Raises:
+            OSError: On any transfer error, or if the file cannot be written.
+
+        """
+        timeout = (self.timeout[1] if isinstance(self.timeout, tuple)
+                   else self.timeout)
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return self._store(
+                iter(lambda: response.read(self.chunk_size), b''), destination,
+                part_path, 0, self._total_size(response, 0))
+
+    def _store(self, chunks, destination, part_path, offset, total):
+        """Writes a response body to the partial file, then renames it.
+
+        Args:
+            chunks (iterable): The body, as byte strings.
+            destination (str): Path the finished file should end up at.
+            part_path (str): Path of the partial file backing the transfer.
+            offset (int): Bytes to keep from the existing partial file.
+            total (int | None): The size the finished file should have.
+
+        Returns:
+            int: Bytes written this call.
+
+        Raises:
+            DownloadError: If the body is not the size that was announced.
+
+        """
+        written = 0
+        with open(part_path, 'ab' if offset else 'wb') as handle:
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                handle.write(chunk)
+                written += len(chunk)
+                if self.progress:
+                    self.progress(offset + written, total)
+
+        if total is not None and offset + written != total:
+            raise DownloadError(
+                f'received {offset + written} bytes instead of {total}')
         os.replace(part_path, destination)
-        return written, resumed
+        return written
 
     def _request(self, url, offset):
         """Issues a streaming GET, asking to resume when offset is non-zero.
@@ -393,7 +494,7 @@ class Downloader:
         """Works out the full size of the resource being fetched.
 
         Args:
-            response (requests.Response): The streaming response.
+            response: The streaming response; anything with HTTP-style headers.
             offset (int): Bytes already on disk from a resumed transfer.
 
         Returns:
@@ -449,8 +550,8 @@ def download_file(urls, destination, expected_hash=None, session=None,
         DownloadResult: What happened, and why if it failed.
 
     Raises:
-        ChecksumError: If a freshly downloaded file does not match a usable
-            recorded MD5 sum.
+        ChecksumError: If only files that do not match a usable recorded MD5
+            sum could be downloaded.
 
     """
     downloader = Downloader(session=session, timeout=timeout,
