@@ -34,6 +34,19 @@ REQUIRED_KEYS = (
     DbTypes.HASHES, DbTypes.KCONF, DbTypes.TYPE,
 )
 
+# Below this size a database is a fixture or an excerpt, not a whole book.
+MIN_BOOK_PACKAGES = 100
+
+# The least share of a book's packages to have each field. The editions checked
+# when this was written have at least 99% for URLs and commands, 98% for MD5
+# sums and 4% for kernel configuration.
+MIN_COVERAGE = {
+    DbTypes.URL: 0.9,
+    DbTypes.COMMANDS: 0.9,
+    DbTypes.HASHES: 0.5,
+    DbTypes.KCONF: 0.01,
+}
+
 DEP_CLASSES = (DbTypes.REQUIRED, DbTypes.RECOMMENDED, DbTypes.OPTIONAL)
 
 LIST_KEYS = (DbTypes.URL, DbTypes.COMMANDS, DbTypes.HASHES, DbTypes.KCONF)
@@ -43,6 +56,7 @@ PKG_TYPE_EXTERNAL = 'external'
 VALID_PKG_TYPES = (PKG_TYPE_BLFS, PKG_TYPE_EXTERNAL)
 
 MD5_RE = re.compile(r'^[0-9a-fA-F]{32}$')
+BOOK_PATCH_RE = re.compile(r'^https?://(?:www\.)?linuxfromscratch\.org/patches/')
 FETCHABLE_URL_RE = re.compile(r'^(?:https?|ftp)://\S', re.IGNORECASE)
 
 
@@ -223,9 +237,12 @@ def _validate_entry_schema(name, entry):
 def _validate_hashes(name, entry):
     """Checks recorded MD5 sums and their pairing with the URL list.
 
-    A BLFS package records exactly one MD5 sum for its tarball while listing
-    required patches as extra URLs, so more URLs than sums is expected and
-    reported as informational. More sums than URLs means the pairing is broken.
+    The sum at an index belongs to the URL at the same index, with null where
+    the book gives no sum. Downloads without one, patches above all, are
+    expected and reported as informational. Databases written by older versions
+    hold a shorter list instead. More sums than URLs means the pairing is
+    broken, and so does a sum for one of the book's own patches, because the
+    book never gives one.
 
     Args:
         name (str): The database key for the entry.
@@ -257,6 +274,21 @@ def _validate_hashes(name, entry):
             '{0} URL(s) but {1} hash(es); {2} download(s) cannot be '
             'verified (normally patches)'.format(
                 len(urls), len(hashes), len(urls) - len(hashes))))
+
+    if entry[DbTypes.TYPE] == PKG_TYPE_BLFS:
+        unverified = [url for url, value in zip(urls, hashes) if value is None]
+        if unverified:
+            issues.append(Issue(
+                INFO, 'unverified-url', name,
+                'the book gives no MD5 sum for: {0}'.format(
+                    ', '.join(unverified))))
+
+    for url, value in zip(urls, hashes):
+        if value is not None and BOOK_PATCH_RE.match(url):
+            issues.append(Issue(
+                WARNING, 'hash-on-patch', name,
+                'the MD5 sum recorded for patch {0!r} belongs to another '
+                'download'.format(url)))
 
     return issues
 
@@ -334,9 +366,9 @@ def _validate_deps(name, entry, known):
 def _validate_names(db):
     """Checks database keys for whitespace damage and key/name disagreement.
 
-    ``strip_text()`` collapses newline-plus-indent runs to a single space but
-    never trims, so an external dependency whose anchor text is wrapped in the
-    book's HTML is stored under a key with a leading space.
+    Anchor text wrapped in the book's HTML carries newlines and indentation. A
+    parser that does not trim them stores the dependency under a key that no
+    lookup will find.
 
     Args:
         db (dict): The database.
@@ -400,6 +432,36 @@ def _validate_aliases(db):
     ]
 
 
+def _validate_coverage(db):
+    """Checks that no field is missing throughout a whole book.
+
+    A markup change in a new edition does not break the parser, it makes one
+    selector match next to nothing. Every package then looks plausible on its
+    own.
+
+    Args:
+        db (dict): The database.
+
+    Returns:
+        list: Issues found.
+    """
+    entries = [entry for entry in db.values()
+               if isinstance(entry, dict) and entry.get(DbTypes.TYPE) == PKG_TYPE_BLFS]
+    if len(entries) < MIN_BOOK_PACKAGES:
+        return []
+
+    issues = []
+    for key, share in MIN_COVERAGE.items():
+        count = sum(isinstance(entry.get(key), list) and any(entry[key])
+                    for entry in entries)
+        if count < share * len(entries):
+            issues.append(Issue(
+                ERROR, 'field-rarely-set', None,
+                "only {0} of {1} BLFS packages have any '{2}'; the book's "
+                'markup has probably changed'.format(count, len(entries), key)))
+    return issues
+
+
 def validate_database(db):
     """Validates a scraped BLFS dependency database.
 
@@ -435,6 +497,7 @@ def validate_database(db):
 
     issues.extend(_validate_names(db))
     issues.extend(_validate_aliases(db))
+    issues.extend(_validate_coverage(db))
 
     for dep in sorted(unresolved):
         referrers = sorted(unresolved[dep])

@@ -1,9 +1,10 @@
 """Parser tests for the BLFS book scraper.
 
 The scraper is the schema: nothing downstream can be more correct than what
-``collect_package_info()`` extracts from the book's HTML. These tests pin its
-behaviour against hand-written fixtures that mimic the real book markup, so a
-BLFS layout change fails here instead of silently degrading the database.
+``parse_page()`` extracts from the book's HTML. These tests pin its behaviour
+against hand-written fixtures that mimic the real book markup, so a BLFS layout
+change fails here instead of silently degrading the database. Markup the parser
+once misread is covered in ``test_book_parsing.py``.
 
 Everything is offline. ``bootstrap()`` is exercised with ``url_get`` replaced,
 and no test performs network I/O.
@@ -14,68 +15,46 @@ each other.
 """
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
-from bs4 import BeautifulSoup as bs4
+import requests
 
 from blfs_manager import bootstrapper
 from blfs_manager.bootstrapper import (
-    collect_package_info, filter_ftp, strip_text,
+    BookError, build_database, parse_index, parse_page, strip_text,
 )
 from blfs_manager.define import DbTypes
 
 FIXTURES = Path(__file__).parent / 'fixtures'
+BASE = 'https://book.invalid/'
+PAGE_URL = BASE + 'general/page.html'
 
 
-def load_fixture(name):
-    """Parses a fixture file into a BeautifulSoup document.
+def parse_html(markup):
+    """Parses one page and returns the database it makes up.
+
+    Args:
+        markup (str): HTML source.
+
+    Returns:
+        dict: The database, in the form it has on disk.
+    """
+    database = build_database({PAGE_URL: parse_page(markup, PAGE_URL)})
+    return {name: asdict(entry) for name, entry in database.items()}
+
+
+def parse(name):
+    """Parses a fixture file the same way.
 
     Args:
         name (str): File name inside ``tests/fixtures``.
 
     Returns:
-        bs4.BeautifulSoup: The parsed document.
+        dict: The database, in the form it has on disk.
     """
-    return bs4((FIXTURES / name).read_text(), 'html.parser')
-
-
-def parse(name, element_class='sect1', element='h1'):
-    """Runs the collector over a fixture and returns the resulting database.
-
-    Args:
-        name (str): Fixture file name.
-        element_class (str): Class of the heading element to read the name from.
-        element (str): Tag name of the heading element.
-
-    Returns:
-        dict: A copy of the module-level database after collection.
-    """
-    collect_package_info(load_fixture(name), element_class, element)
-    return dict(bootstrapper.database)
-
-
-def parse_html(markup, element_class='sect1', element='h1'):
-    """Runs the collector over an inline HTML snippet.
-
-    Args:
-        markup (str): HTML source.
-        element_class (str): Class of the heading element.
-        element (str): Tag name of the heading element.
-
-    Returns:
-        dict: A copy of the module-level database after collection.
-    """
-    collect_package_info(bs4(markup, 'html.parser'), element_class, element)
-    return dict(bootstrapper.database)
-
-
-@pytest.fixture(autouse=True)
-def clean_database():
-    """Isolates tests from the scraper's module-level ``database`` global."""
-    bootstrapper.database.clear()
-    yield bootstrapper.database
-    bootstrapper.database.clear()
+    return parse_html((FIXTURES / name).read_text())
 
 
 class TestStripText:
@@ -86,14 +65,11 @@ class TestStripText:
     def test_collapses_a_run_of_blank_lines(self):
         assert strip_text('Foo\n\n\nBar') == 'Foo Bar'
 
-    def test_bare_newline_is_not_collapsed(self):
-        # The pattern is '\n\s+', so a newline with nothing after it survives.
-        # Build commands rely on this: their embedded newlines must be kept.
-        assert strip_text('make\nmake install') == 'make\nmake install'
+    def test_collapses_a_bare_newline(self):
+        assert strip_text('Foo\nBar') == 'Foo Bar'
 
-    def test_does_not_trim_leading_or_trailing_spaces(self):
-        # This is why 19 external packages ship under keys like ' Tk'.
-        assert strip_text('  Tk  ') == '  Tk  '
+    def test_trims_leading_and_trailing_spaces(self):
+        assert strip_text('  Tk  ') == 'Tk'
 
     def test_leaves_plain_text_untouched(self):
         assert strip_text('NSPR-4.35') == 'NSPR-4.35'
@@ -101,75 +77,10 @@ class TestStripText:
     def test_handles_empty_string(self):
         assert strip_text('') == ''
 
-    def test_non_breaking_space_is_preserved(self):
-        # Book chapter cross-references carry U+00A0 and reach the database
-        # with it intact, e.g. 'Chapter\xa024.\xa0Graphical Environments'.
+    def test_non_breaking_space_becomes_a_plain_one(self):
+        # Nobody can type the name of a chapter that contains U+00A0.
         assert strip_text('Chapter\xa024.\xa0Graphical Environments') == \
-            'Chapter\xa024.\xa0Graphical Environments'
-
-
-class TestFilterFtp:
-    """Pins the current behaviour of the index-parity mirror filter.
-
-    ``filter_ftp()`` keeps a URL when its position is even *or* it is not an
-    FTP URL. That is a positional guess about how the book orders mirrors, not
-    a rule about the URLs themselves; these tests document what it actually
-    does today so a future rewrite has a baseline to diff against.
-    """
-
-    def test_empty_list(self):
-        assert filter_ftp([]) == []
-
-    def test_single_http_url_is_kept(self):
-        assert filter_ftp(['https://a/x.tar.gz']) == ['https://a/x.tar.gz']
-
-    def test_drops_the_ftp_mirror_following_an_http_url(self):
-        assert filter_ftp(['https://a/x.tar.gz', 'ftp://a/x.tar.gz']) == \
-            ['https://a/x.tar.gz']
-
-    def test_keeps_every_http_url(self):
-        urls = ['https://a/x.tar.gz', 'https://b/x.patch', 'https://c/y.patch']
-        assert filter_ftp(urls) == urls
-
-    def test_patch_url_after_the_tarball_survives(self):
-        # The 89-package patch case must not be filtered away.
-        urls = ['https://a/httpd.tar.bz2', 'https://lfs/httpd-layout.patch']
-        assert filter_ftp(urls) == urls
-
-    def test_ftp_url_at_an_even_index_is_kept(self):
-        # The heuristic leaks: parity, not the scheme, decides the outcome.
-        urls = ['https://a/x.tar.gz', 'ftp://b/x.tar.gz', 'ftp://c/x.tar.gz']
-        assert filter_ftp(urls) == ['https://a/x.tar.gz', 'ftp://c/x.tar.gz']
-
-    def test_ftp_only_list_keeps_the_even_entries(self):
-        urls = ['ftp://a/x.tar.gz', 'ftp://b/x.tar.gz']
-        assert filter_ftp(urls) == ['ftp://a/x.tar.gz']
-
-    def test_leading_ftp_url_is_kept_because_index_zero_is_even(self):
-        assert filter_ftp(['ftp://a/x.tar.gz', 'https://b/x.tar.gz']) == \
-            ['ftp://a/x.tar.gz', 'https://b/x.tar.gz']
-
-    def test_texlive_bypasses_the_filter_entirely(self):
-        urls = ['ftp://tug.org/texlive/a.tar.xz', 'ftp://tug.org/texlive/b.tar.xz']
-        assert filter_ftp(urls) == urls
-
-    def test_texlive_returns_the_caller_s_list_object(self):
-        # Not a copy: the caller's list is aliased into the database.
-        urls = ['ftp://tug.org/texlive/a.tar.xz']
-        assert filter_ftp(urls) is urls
-
-    def test_texlive_match_anywhere_returns_all_earlier_urls_too(self):
-        # The check runs inside the loop, so a texlive URL at any position
-        # discards the partially built result and returns the whole input.
-        urls = ['https://a/x.tar.gz', 'ftp://b/x.tar.gz',
-                'ftp://tug.org/texlive/c.tar.xz']
-        assert filter_ftp(urls) == urls
-
-    def test_matches_texlive_as_a_bare_substring(self):
-        # Unanchored: any URL merely containing the word is treated as texlive.
-        urls = ['https://example.org/not-texlive-really/a.tar.gz',
-                'ftp://example.org/mirror/a.tar.gz']
-        assert filter_ftp(urls) == urls
+            'Chapter 24. Graphical Environments'
 
 
 class TestStandardPackagePage:
@@ -284,32 +195,13 @@ class TestExternalDependencies:
         assert entry[DbTypes.KCONF] == []
         assert all(v == [] for v in entry[DbTypes.DEPS].values())
 
-    def test_a_later_page_overwrites_an_earlier_external_record(self):
-        # Externals are keyed on anchor text, so the last page scraped wins.
-        first = ('<div class="sect1"><h1 class="sect1">A-1.0</h1>'
-                 '<p class="optional">Optional: <a class="ulink" '
-                 'href="https://one.example/">Shared</a></p></div>')
-        second = ('<div class="sect1"><h1 class="sect1">B-1.0</h1>'
-                  '<p class="optional">Optional: <a class="ulink" '
-                  'href="https://two.example/">Shared</a></p></div>')
-        parse_html(first)
-        db = parse_html(second)
-        assert db['Shared'][DbTypes.URL] == ['https://two.example/']
-
-    def test_wrapped_anchor_text_yields_an_untrimmed_key(self):
-        # Reproduces the real defect behind keys such as ' Tk' and ' emacs':
-        # strip_text() collapses the wrap but never trims the leading space.
+    def test_wrapped_anchor_text_is_trimmed(self):
         db = parse('wrapped_name_package.html')
-        assert ' Cantarell fonts' in db
-        assert 'Cantarell fonts' not in db
-
-    def test_the_untrimmed_name_is_also_what_gets_recorded_as_the_dependency(self):
-        db = parse('wrapped_name_package.html')
+        assert 'Cantarell fonts' in db
         entry = db['Setting up the Xorg Build Environment']
-        assert entry[DbTypes.DEPS][DbTypes.OPTIONAL] == [' Cantarell fonts']
+        assert entry[DbTypes.DEPS][DbTypes.OPTIONAL] == ['Cantarell fonts']
 
     def test_package_heading_is_trimmed_even_when_wrapped(self):
-        # The page name gets an explicit .strip(); external deps do not.
         db = parse('wrapped_name_package.html')
         assert 'Setting up the Xorg Build Environment' in db
 
@@ -353,15 +245,37 @@ class TestPackagesWithoutUrlsOrDeps:
 
     def test_missing_heading_raises_rather_than_storing_a_bad_name(self):
         # A book heading change must fail loudly, not write a junk key.
-        with pytest.raises(AttributeError):
+        with pytest.raises(BookError, match='general/page.html'):
             parse_html('<div class="sect1"><p>no heading here</p></div>')
+
+
+A_URL = 'Download (HTTP): <a class="ulink" href="https://a/p.tar.gz">a</a>'
+B_URL = 'Download (HTTP): <a class="ulink" href="https://b/q.tar.gz">b</a>'
+FTP_URL = 'Download (FTP): <a class="ulink" href="ftp://a/p.tgz">a</a>'
+
+
+def package_page(*lists):
+    """Builds a page whose package information holds the given download lists.
+
+    Args:
+        *lists (list): The items of each list, as HTML.
+
+    Returns:
+        str: The markup.
+    """
+    return ('<div class="sect1"><h1 class="sect1">P-1.0</h1><div class="package">'
+            + ''.join('<div class="itemizedlist"><ul>'
+                      + ''.join(f'<li><p>{item}</p></li>' for item in items)
+                      + '</ul></div>' for items in lists)
+            + '</div></div>')
 
 
 class TestUrlAndHashPairing:
     def test_patch_url_is_kept_but_carries_no_hash(self):
         entry = parse('patched_package.html')['Apache-2.4.55']
         assert len(entry[DbTypes.URL]) == 2
-        assert len(entry[DbTypes.HASHES]) == 1
+        assert entry[DbTypes.HASHES][0] is not None
+        assert entry[DbTypes.HASHES][1] is None
 
     def test_the_tarball_is_first_and_the_patch_second(self):
         entry = parse('patched_package.html')['Apache-2.4.55']
@@ -369,16 +283,25 @@ class TestUrlAndHashPairing:
         assert entry[DbTypes.URL][1].endswith('.patch')
 
     def test_hashes_are_gathered_from_every_itemizedlist_on_the_page(self):
-        markup = ('<div class="sect1"><h1 class="sect1">P-1.0</h1>'
-                  '<div class="itemizedlist"><p>'
-                  '<a class="ulink" href="https://a/p.tar.gz">a</a></p>'
-                  '<p>Download MD5 sum: ' + 'a' * 32 + '</p></div>'
-                  '<div class="itemizedlist"><p>'
-                  '<a class="ulink" href="https://b/extra.tar.gz">b</a></p>'
-                  '<p>Download MD5 sum: ' + 'b' * 32 + '</p></div></div>')
-        entry = parse_html(markup)['P-1.0']
+        entry = parse_html(package_page(
+            [A_URL, 'Download MD5 sum: ' + 'a' * 32],
+            [B_URL, 'Download MD5 sum: ' + 'b' * 32]))['P-1.0']
+        assert entry[DbTypes.URL] == ['https://a/p.tar.gz', 'https://b/q.tar.gz']
         assert entry[DbTypes.HASHES] == ['a' * 32, 'b' * 32]
-        assert len(entry[DbTypes.URL]) == 2
+
+    def test_an_ftp_url_without_an_http_one_is_kept(self):
+        # stunnel in BLFS 11.3 was only served over FTP.
+        entry = parse_html(package_page(
+            [FTP_URL, 'Download MD5 sum: ' + 'a' * 32, B_URL]))['P-1.0']
+        assert entry[DbTypes.URL] == ['ftp://a/p.tgz', 'https://b/q.tar.gz']
+        assert entry[DbTypes.HASHES] == ['a' * 32, None]
+
+    def test_an_ftp_mirror_is_dropped_even_under_another_name(self):
+        # UnZip in BLFS 11.3: unzip60.tar.gz over HTTP, unzip60.tgz over FTP.
+        entry = parse_html(package_page(
+            [A_URL, FTP_URL, 'Download MD5 sum: ' + 'a' * 32]))['P-1.0']
+        assert entry[DbTypes.URL] == ['https://a/p.tar.gz']
+        assert entry[DbTypes.HASHES] == ['a' * 32]
 
     def test_prose_explaining_no_md5_is_available_yields_no_hash(self):
         # install-tl-unx's book entry reads "not available, because the
@@ -386,225 +309,194 @@ class TestUrlAndHashPairing:
         entry = parse('junk_hash_package.html')['install-tl-unx']
         assert entry[DbTypes.HASHES] == [None]
 
-    def test_prose_after_the_md5_label_yields_no_hash(self):
-        markup = ('<div class="sect1"><h1 class="sect1">P-1.0</h1>'
-                  '<div class="itemizedlist">'
-                  '<p>Download MD5 sum: see upstream</p></div></div>')
-        entry = parse_html(markup)['P-1.0']
-        assert entry[DbTypes.HASHES] == [None]
-
-    def test_empty_md5_paragraph_yields_no_hash(self):
-        markup = ('<div class="sect1"><h1 class="sect1">P-1.0</h1>'
-                  '<div class="itemizedlist">'
-                  '<p>Download MD5 sum:</p></div></div>')
-        entry = parse_html(markup)['P-1.0']
+    @pytest.mark.parametrize('items', [
+        [], ['Download MD5 sum:'], ['Download MD5 sum: see upstream'],
+        ['Download MD5 sum: fix-me-please-editor-0cc7774186c'],
+    ], ids=['no-paragraph', 'empty', 'prose', 'placeholder'])
+    def test_a_download_without_a_usable_sum_has_none(self, items):
+        entry = parse_html(package_page([A_URL] + items))['P-1.0']
+        assert entry[DbTypes.URL] == ['https://a/p.tar.gz']
         assert entry[DbTypes.HASHES] == [None]
 
     def test_md5_is_extracted_even_amid_surrounding_prose(self):
-        markup = ('<div class="sect1"><h1 class="sect1">P-1.0</h1>'
-                  '<div class="itemizedlist">'
-                  '<p>Download MD5 sum: ' + 'C' * 32 + ' (verified upstream)'
-                  '</p></div></div>')
-        entry = parse_html(markup)['P-1.0']
+        entry = parse_html(package_page(
+            [A_URL, 'Download MD5 sum: ' + 'C' * 32 + ' (verified upstream)']))['P-1.0']
         assert entry[DbTypes.HASHES] == ['c' * 32]
-
-    def test_url_without_any_md5_paragraph(self):
-        markup = ('<div class="sect1"><h1 class="sect1">P-1.0</h1>'
-                  '<div class="itemizedlist"><p>Download (HTTP): '
-                  '<a class="ulink" href="https://a/p.tar.gz">a</a></p></div></div>')
-        entry = parse_html(markup)['P-1.0']
-        assert entry[DbTypes.URL] == ['https://a/p.tar.gz']
-        assert entry[DbTypes.HASHES] == []
 
 
 class TestMultiModulePage:
-    def _collect_modules(self, name):
-        soup = load_fixture(name)
-        for module in soup.find_all('div', class_='sect2'):
-            if module.find_all('div', class_='package'):
-                collect_package_info(module, 'sect2', 'h2')
-        return dict(bootstrapper.database)
-
     def test_each_module_becomes_its_own_package(self):
-        db = self._collect_modules('multi_module.html')
-        assert set(db) == {'Archive::Zip-1.68', 'File::Which-1.27'}
+        db = parse('multi_module.html')
+        assert [k for k, v in db.items() if v[DbTypes.TYPE] == 'BLFS'] == \
+            ['Archive::Zip-1.68', 'File::Which-1.27']
 
     def test_the_page_level_h1_is_not_recorded(self):
-        db = self._collect_modules('multi_module.html')
-        assert 'Perl Modules' not in db
+        assert 'Perl Modules' not in parse('multi_module.html')
 
     def test_a_sect2_without_a_package_div_is_skipped(self):
-        db = self._collect_modules('multi_module.html')
+        db = parse('multi_module.html')
         assert 'Notes on Perl Modules' not in db
         assert not any('must never be scraped' in c
                        for e in db.values() for c in e[DbTypes.COMMANDS])
 
     def test_module_urls_and_hashes_are_not_mixed_between_modules(self):
-        db = self._collect_modules('multi_module.html')
+        db = parse('multi_module.html')
         assert db['Archive::Zip-1.68'][DbTypes.HASHES] == \
             ['a33993309322164867c99e04a4000ee3']
         assert db['File::Which-1.27'][DbTypes.HASHES] == \
             ['d5c9154262b93398f0750ec364207639']
 
     def test_module_dependencies_are_scoped_to_their_module(self):
-        db = self._collect_modules('multi_module.html')
+        db = parse('multi_module.html')
         assert db['Archive::Zip-1.68'][DbTypes.DEPS][DbTypes.REQUIRED] == ['UnZip-6.0']
         assert db['File::Which-1.27'][DbTypes.DEPS][DbTypes.REQUIRED] == []
 
     def test_module_commands_are_scoped_to_their_module(self):
-        db = self._collect_modules('multi_module.html')
+        db = parse('multi_module.html')
         assert db['Archive::Zip-1.68'][DbTypes.COMMANDS] == \
             ['perl Makefile.PL &&\nmake', 'make install']
         assert db['File::Which-1.27'][DbTypes.COMMANDS] == ['perl Makefile.PL']
 
-    def test_modules_are_recorded_as_blfs_packages(self):
-        db = self._collect_modules('multi_module.html')
-        assert all(e[DbTypes.TYPE] == 'BLFS' for e in db.values())
 
-    def test_sect1_selectors_would_find_nothing_on_a_module(self):
-        soup = load_fixture('multi_module.html')
-        module = soup.find_all('div', class_='sect2')[0]
-        assert module.find('h1', class_='sect1') is None
+class TestParseIndex:
+    def index(self):
+        return (FIXTURES / 'longindex.html').read_bytes()
 
-    def test_reading_a_module_page_whole_would_collapse_it_into_one_entry(self):
-        # Documents why bootstrap() dispatches on the sect2 count: taking the
-        # sect1 path here would merge every module's urls, hashes and commands
-        # under the chapter heading.
-        db = parse('multi_module.html')
-        assert set(db) == {'Perl Modules'}
-        assert len(db['Perl Modules'][DbTypes.URL]) == 2
-        assert len(db['Perl Modules'][DbTypes.HASHES]) == 2
+    def test_lists_each_package_page_once_without_fragments(self):
+        packages, _ = parse_index(self.index(), BASE)
+        assert packages == [BASE + 'server/apache.html', BASE + 'general/nspr.html',
+                            BASE + 'general/perl-modules.html']
+
+    def test_pages_of_other_sections_exclude_the_package_pages(self):
+        markup = self.index().replace(
+            b'"server/apache.html">Apache-2.4.55</a><br /></span>\n          </li>\n'
+            b'        </ul>\n      </div>',
+            b'"general/hwdata.html">hwdata-0.398</a></span></li></ul></div>')
+        _, others = parse_index(markup, BASE)
+        assert others == [BASE + 'general/hwdata.html']
+
+    def test_layout_whitespace_does_not_matter(self):
+        markup = b''.join(line.strip() + b' ' for line in self.index().splitlines())
+        assert len(parse_index(markup.replace(b'> <', b'><'), BASE)[0]) == 3
+
+    @pytest.mark.parametrize('markup', [
+        b'<h1>503 Service Unavailable</h1>',
+        b'<h2><a id="package-index"></a>Packages</h2>',
+        b'<h2><a id="package-index"></a>Packages</h2><ul></ul>',
+    ])
+    def test_a_missing_or_empty_package_section_is_an_error(self, markup):
+        with pytest.raises(BookError, match='longindex.html'):
+            parse_index(markup, BASE)
 
 
 class Response:
     """Stands in for a requests.Response, exposing only what bootstrap() reads."""
 
-    def __init__(self, text):
-        self.text = text
+    def __init__(self, content):
+        self.content = content
 
 
-def redirect_database(monkeypatch, tmp_path):
-    """Points the scraper's database write at a temporary directory.
-
-    Both the supported environment override and the historical module constant
-    are set, so the redirection holds however the write path is resolved.
-
-    Args:
-        monkeypatch: The pytest monkeypatch fixture.
-        tmp_path (pathlib.Path): Directory the database should be written to.
-
-    Returns:
-        pathlib.Path: The directory the database will be written to.
-    """
-    monkeypatch.setenv('BLFS_PM_STATE_DIR', str(tmp_path))
-    monkeypatch.setattr(bootstrapper, 'DB_PATH', str(tmp_path / 'lfs-deps-test'),
-                        raising=False)
-    return tmp_path
-
-
-def written_databases(state_dir):
-    """Lists database files the scraper wrote, excluding temporaries.
-
-    Args:
-        state_dir (pathlib.Path): The redirected state directory.
-
-    Returns:
-        list: Matching paths, sorted by name.
-    """
-    return sorted(p for p in state_dir.iterdir()
-                  if p.is_file() and not p.name.endswith('.tmp'))
-
-
-class TestBootstrapDispatch:
+class TestBootstrap:
     """Drives bootstrap() end to end with the network replaced."""
 
     @pytest.fixture
-    def offline_book(self, monkeypatch, tmp_path):
+    def book(self, monkeypatch):
+        """Serves the fixtures as a book; tests change the pages it holds."""
         pages = {
-            'BOOK/longindex.html': 'longindex.html',
-            'BOOK/general/nspr.html': 'standard_package.html',
-            'BOOK/server/apache.html': 'patched_package.html',
-            'BOOK/general/perl-modules.html': 'multi_module.html',
-        }
+            BASE + url: (FIXTURES / name).read_bytes() for url, name in {
+                'longindex.html': 'longindex.html',
+                'general/nspr.html': 'standard_package.html',
+                'server/apache.html': 'patched_package.html',
+                'general/perl-modules.html': 'multi_module.html',
+            }.items()}
         requested = []
 
         def fake_url_get(url, headers=None, timeout=30):
             requested.append(url)
-            return Response((FIXTURES / pages[url]).read_text())
+            if url not in pages:
+                response = requests.Response()
+                response.status_code = 404
+                raise requests.HTTPError(url, response=response)
+            return Response(pages[url])
 
         monkeypatch.setattr(bootstrapper, 'url_get', fake_url_get)
-        state_dir = redirect_database(monkeypatch, tmp_path)
-        return state_dir, requested
+        pages['requested'] = requested
+        return pages
 
-    def test_scrapes_every_indexed_page(self, offline_book):
-        _, requested = offline_book
-        bootstrapper.bootstrap('BOOK/')
-        assert sorted(requested) == [
-            'BOOK/general/nspr.html',
-            'BOOK/general/perl-modules.html',
-            'BOOK/longindex.html',
-            'BOOK/server/apache.html',
-        ]
+    @pytest.fixture
+    def db_path(self, tmp_path):
+        return tmp_path / 'state' / 'lfs-deps-test'
 
-    def test_fragment_links_in_the_index_are_not_fetched(self, offline_book):
-        _, requested = offline_book
-        bootstrapper.bootstrap('BOOK/')
+    def test_fetches_every_indexed_page_once(self, book, db_path):
+        bootstrapper.bootstrap(BASE, db_path)
+        indexed = [BASE + 'general/nspr.html', BASE + 'general/perl-modules.html',
+                   BASE + 'longindex.html', BASE + 'server/apache.html']
+        requested = book['requested']
+        assert set(indexed) <= set(requested)
+        assert len(requested) == len(set(requested))
         assert not any('#' in url for url in requested)
 
-    def test_standard_pages_and_modules_are_both_collected(self, offline_book):
-        bootstrapper.bootstrap('BOOK/')
+    def test_standard_pages_modules_and_externals_are_written(self, book, db_path):
+        bootstrapper.bootstrap(BASE, db_path)
+        written = json.loads(db_path.read_text())
         assert {'NSPR-4.35', 'Apache-2.4.55', 'Archive::Zip-1.68',
-                'File::Which-1.27'} <= set(bootstrapper.database)
-
-    def test_module_page_is_not_collapsed_into_its_chapter_heading(self, offline_book):
-        bootstrapper.bootstrap('BOOK/')
-        assert 'Perl Modules' not in bootstrapper.database
-
-    def test_external_deps_are_written_alongside_blfs_packages(self, offline_book):
-        bootstrapper.bootstrap('BOOK/')
-        assert bootstrapper.database['Cyrus SASL'][DbTypes.TYPE] == 'external'
-
-    def test_writes_a_loadable_json_database(self, offline_book):
-        state_dir, _ = offline_book
-        bootstrapper.bootstrap('BOOK/')
-        databases = written_databases(state_dir)
-        assert len(databases) == 1
-        written = json.loads(databases[0].read_text())
-        assert written == bootstrapper.database
+                'File::Which-1.27', 'Cyrus SASL'} <= set(written)
+        assert 'Perl Modules' not in written
         assert written['Apache-2.4.55'][DbTypes.URL][1].endswith('.patch')
 
-    def test_leaves_no_temporary_file_behind(self, offline_book):
-        state_dir, _ = offline_book
-        bootstrapper.bootstrap('BOOK/')
-        assert not list(state_dir.glob('*.tmp'))
+    def test_packages_are_written_in_index_order(self, book, db_path):
+        bootstrapper.bootstrap(BASE, db_path)
+        written = json.loads(db_path.read_text())
+        assert [k for k, v in written.items() if v[DbTypes.TYPE] == 'BLFS'] == \
+            ['Apache-2.4.55', 'NSPR-4.35', 'Archive::Zip-1.68', 'File::Which-1.27']
 
-    def test_a_single_sect2_page_falls_through_to_the_sect1_path(self, monkeypatch,
-                                                                 tmp_path):
-        # bootstrap() dispatches on 'more than one sect2'. A page carrying
-        # exactly one module is read as a standard package instead.
-        page = ('<div class="sect1"><h1 class="sect1">Chapter Heading</h1>'
-                '<div class="sect2"><h2 class="sect2">Only::Module-1.0</h2>'
-                '<div class="package"><div class="itemizedlist"><p>'
-                '<a class="ulink" href="https://a/m.tar.gz">a</a></p></div>'
-                '</div></div></div>')
-        index = ('<h3><a id="package-index"></a>Package Index</h3>\n'
-                 '<dl><dt><a href="only.html">Only</a></dt></dl>')
+    def test_writes_the_installed_database_by_default(self, book, monkeypatch, tmp_path):
+        monkeypatch.setenv('BLFS_PM_STATE_DIR', str(tmp_path))
+        bootstrapper.bootstrap(BASE)
+        assert 'NSPR-4.35' in json.loads(bootstrapper.paths.db_path().read_text())
 
-        def fake_url_get(url, headers=None, timeout=30):
-            return Response(index if url.endswith('longindex.html') else page)
+    def test_leaves_no_temporary_file_behind(self, book, db_path):
+        bootstrapper.bootstrap(BASE, db_path)
+        assert list(db_path.parent.iterdir()) == [db_path]
 
-        monkeypatch.setattr(bootstrapper, 'url_get', fake_url_get)
-        redirect_database(monkeypatch, tmp_path)
-        bootstrapper.bootstrap('BOOK/')
+    def test_every_run_starts_from_an_empty_database(self, book, tmp_path):
+        bootstrapper.bootstrap(BASE, tmp_path / 'first')
+        book[BASE + 'general/nspr.html'] = book[BASE + 'general/nspr.html'].replace(
+            b'NSPR-4.35', b'NSPR-4.37')
+        bootstrapper.bootstrap(BASE, tmp_path / 'second')
+        second = json.loads((tmp_path / 'second').read_text())
+        assert 'NSPR-4.37' in second
+        assert 'NSPR-4.35' not in second
 
-        assert 'Chapter Heading' in bootstrapper.database
-        assert 'Only::Module-1.0' not in bootstrapper.database
+    @pytest.mark.parametrize('break_book', [
+        lambda book: book.pop(BASE + 'longindex.html'),
+        lambda book: book.pop(BASE + 'server/apache.html'),
+        lambda book: book.update({BASE + 'longindex.html': b'<h1>Moved</h1>'}),
+        lambda book: book.update({BASE + 'server/apache.html': b'<h1>Moved</h1>'}),
+    ], ids=['no-index', 'page-missing', 'index-changed', 'page-changed'])
+    def test_a_failure_raises_and_keeps_the_previous_database(self, book, db_path,
+                                                              break_book):
+        db_path.parent.mkdir()
+        db_path.write_text('previous')
+        break_book(book)
+        with pytest.raises((BookError, requests.HTTPError)):
+            bootstrapper.bootstrap(BASE, db_path)
+        assert db_path.read_text() == 'previous'
+        assert list(db_path.parent.iterdir()) == [db_path]
 
-    def test_database_global_is_not_reset_between_runs(self, offline_book):
-        # bootstrap() accumulates into a module-level dict, so a second scrape
-        # of a smaller book keeps every stale entry from the first.
-        bootstrapper.bootstrap('BOOK/')
-        stale = 'Ghost-9.9'
-        bootstrapper.database[stale] = {}
-        bootstrapper.bootstrap('BOOK/')
-        assert stale in bootstrapper.database
+    def test_an_interrupted_write_leaves_nothing_behind(self, book, db_path,
+                                                        monkeypatch):
+        def interrupted(database, file):
+            file.write('{"NSPR-4.35": ')
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(bootstrapper.json, 'dump', interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            bootstrapper.bootstrap(BASE, db_path)
+        assert list(db_path.parent.iterdir()) == []
+
+    def test_an_unwritable_target_is_reported_before_fetching(self, book, tmp_path):
+        (tmp_path / 'file').write_text('')
+        with pytest.raises(NotADirectoryError):
+            bootstrapper.bootstrap(BASE, tmp_path / 'file' / 'db')
+        assert book['requested'] == []
