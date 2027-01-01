@@ -45,6 +45,7 @@ Resuming a build::
             ...
 """
 
+import fcntl
 import json
 import logging
 import os
@@ -250,6 +251,7 @@ class BuildJournal(object):
         self.max_bytes = max_bytes
         self.backup_count = max(0, backup_count)
         self._queue_id = None
+        self._writing = False
 
     @property
     def active_queue_id(self):
@@ -631,11 +633,18 @@ class BuildJournal(object):
 
         """
         created = not self.path.exists()
+        # A signal handler may record an event while this very method is
+        # interrupted; waiting for its own lock would never end.
+        nested, self._writing = self._writing, True
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             handle = os.open(
                 self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
             try:
+                # Without the lock, another writer's half-finished line would
+                # look like one that was cut off.
+                if not nested:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
                 size = os.fstat(handle).st_size
                 if size and os.pread(handle, 1, size - 1) != b'\n':
                     payload = b'\n' + payload
@@ -651,6 +660,8 @@ class BuildJournal(object):
                 f'Could not write build journal {self.path} ({exc}) - '
                 f'resume information will be incomplete.', 'red'))
             return False
+        finally:
+            self._writing = nested
 
         if created:
             self._sync_directory()

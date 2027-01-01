@@ -655,6 +655,32 @@ class TestConcurrentAppends:
             assert isinstance(json.loads(line), dict)
 
 
+    def test_a_signal_handler_can_write_during_a_write(self, journal, monkeypatch):
+        """Ctrl+C aborts the queue from wherever the build happens to be."""
+        journal.start_queue('A-1.0', QUEUE)
+        real = os.pread
+
+        def interrupted(*args):
+            monkeypatch.setattr(os, 'pread', real)
+            signal.raise_signal(signal.SIGINT)
+            return real(*args)
+
+        def handler(signum, frame):
+            journal.abort_queue(reason='interrupted')
+            raise SystemExit(1)
+
+        previous = signal.signal(signal.SIGINT, handler)
+        monkeypatch.setattr(os, 'pread', interrupted)
+        try:
+            with pytest.raises(SystemExit):
+                journal.complete_package('D-1.0')
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+        assert journal.history()[0].outcome == OUTCOME_ABORTED
+        assert journal.resume_state().remaining == QUEUE
+
+
 class TestClear:
     def test_clear_removes_journal_and_backups(self, journal_path):
         journal = BuildJournal(journal_path, max_bytes=512, backup_count=2)
