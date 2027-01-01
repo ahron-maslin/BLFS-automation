@@ -6,6 +6,7 @@ import stat
 import pytest
 
 from blfs_manager import paths
+from blfs_manager.book import Book
 
 
 ENV_VARS = (
@@ -196,48 +197,48 @@ class TestEnsureWritable:
         assert str(unwritable_dir) in message
 
 
-class TestPackagedDbPath:
-    def test_finds_the_shipped_seed(self, tmp_path):
-        seed = tmp_path / 'lfs-deps-11.3'
-        seed.write_text('{}')
-        assert paths.packaged_db_path(tmp_path) == seed
+class TestPackagedDbPaths:
+    def test_lists_every_shipped_edition(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path)
+        for name in ('lfs-deps-12.4', 'lfs-deps-11.3'):
+            (tmp_path / name).write_text('{}')
+        assert [p.name for p in paths.packaged_db_paths()] == [
+            'lfs-deps-11.3', 'lfs-deps-12.4']
 
-    def test_none_when_no_seed_ships(self, tmp_path):
-        assert paths.packaged_db_path(tmp_path) is None
+    def test_empty_when_nothing_ships(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path)
+        assert paths.packaged_db_paths() == []
 
-    def test_ignores_temporary_files(self, tmp_path):
+    def test_ignores_temporary_files(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path)
         (tmp_path / 'lfs-deps-11.3.tmp').write_text('partial')
-        assert paths.packaged_db_path(tmp_path) is None
+        assert paths.packaged_db_paths() == []
 
-    def test_picks_the_newest_edition(self, tmp_path):
+
+class TestPackagedDbPath:
+    def test_finds_the_requested_edition(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path)
+        for name in ('lfs-deps-11.3', 'lfs-deps-12.4'):
+            (tmp_path / name).write_text('{}')
+        assert paths.packaged_db_path().name == 'lfs-deps-11.3'
+        assert paths.packaged_db_path(Book.parse('12.4')).name == 'lfs-deps-12.4'
+
+    def test_none_when_the_edition_does_not_ship(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path)
         (tmp_path / 'lfs-deps-11.3').write_text('{}')
-        newest = tmp_path / 'lfs-deps-12.0'
-        newest.write_text('{}')
-        assert paths.packaged_db_path(tmp_path) == newest
+        assert paths.packaged_db_path(Book.parse('11.3-systemd')) is None
 
 
 class TestDbPath:
-    def test_uses_the_packaged_seed_name(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path / 'pkg')
-        (tmp_path / 'pkg').mkdir()
-        (tmp_path / 'pkg' / 'lfs-deps-12.0').write_text('{}')
-        monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / 'state'))
-        assert paths.db_path() == tmp_path / 'state' / 'lfs-deps-12.0'
+    def test_is_named_after_the_edition(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+        edition = Book.parse('12.4-systemd')
+        assert paths.db_path(edition) == tmp_path / 'lfs-deps-12.4-systemd'
 
-    def test_falls_back_to_existing_state_database(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path / 'pkg')
-        (tmp_path / 'pkg').mkdir()
-        state = tmp_path / 'state'
-        state.mkdir()
-        (state / 'lfs-deps-10.1').write_text('{}')
-        monkeypatch.setenv(paths.STATE_DIR_ENV, str(state))
-        assert paths.db_path() == state / 'lfs-deps-10.1'
-
-    def test_default_name_when_nothing_exists(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(paths, 'PACKAGE_DIR', tmp_path / 'pkg')
-        (tmp_path / 'pkg').mkdir()
-        monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / 'state'))
-        assert paths.db_path().name == paths.DEFAULT_DB_FILENAME
+    def test_default_edition_ignores_other_databases(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+        (tmp_path / 'lfs-deps-12.4').write_text('{}')
+        assert paths.db_path() == tmp_path / 'lfs-deps-11.3'
 
 
 class TestEnsureDb:

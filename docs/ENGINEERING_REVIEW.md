@@ -390,7 +390,7 @@ This is the single feature most likely to save users from a broken system.
 or overnight build. *Approach:* `--yes` / `--dry-run`. Keep interactive as the
 default — that is the project's philosophy. *Complexity: low. Effort: 1 day.*
 
-**6.6 Multi-version book support.** *Why:* `DB_FILENAME` hardcodes `11.3`;
+**6.6 [DONE] Multi-version book support.** *Why:* `DB_FILENAME` hardcodes `11.3`;
 BLFS releases twice a year and users track `stable` or `svn`. *Approach:*
 `lfs-deps-<version>` files selected by `--book-version`, version recorded in
 the DB itself. *Complexity: low. Effort: 1–2 days.* Already on the project TODO.

@@ -1,8 +1,8 @@
-"""Regression tests against the real BLFS 11.3 database shipped with the project.
+"""Regression tests against the real BLFS databases shipped with the project.
 
 These guard the properties that actually matter to someone building a system:
 every required dependency is queued, and nothing is scheduled before what it
-needs. They are skipped if the database file is absent.
+needs. They run once for every shipped edition.
 """
 
 import json
@@ -12,15 +12,16 @@ import pytest
 from blfs_manager.commands import Commands
 from blfs_manager import paths
 
-_SEED_PATH = paths.packaged_db_path()
-
-pytestmark = pytest.mark.skipif(
-    _SEED_PATH is None, reason='book database not present')
+SHIPPED = paths.packaged_db_paths()
 
 
-@pytest.fixture(scope='module')
-def book():
-    with open(_SEED_PATH) as handle:
+def test_the_default_edition_ships():
+    assert paths.DEFAULT_DB_FILENAME in [path.name for path in SHIPPED]
+
+
+@pytest.fixture(scope='module', params=SHIPPED, ids=lambda path: path.name)
+def book(request):
+    with open(request.param) as handle:
         return json.load(handle)
 
 

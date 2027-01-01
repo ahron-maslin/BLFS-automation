@@ -31,7 +31,7 @@ It is recommended that the package should always be run as root, in order to pre
 This package has many options to list, download, list commands, or install a given package.
 Note: once again it is *highly* recommended that you always run this as ```root```!
 
-Usage: ```blfs-pm [-h] [-a] [-b PACKAGE] [-c PACKAGE] [-d PACKAGE] [-f] [-l PACKAGE] [-o] [-r] [-s PACKAGE] [--systemd] [--resume] [--history]```
+Usage: ```blfs-pm [-h] [-a] [-b PACKAGE] [-c PACKAGE] [-d PACKAGE] [-f] [-l PACKAGE] [-o] [-r] [-s PACKAGE] [--book-version VERSION] [--systemd] [--refresh-book] [--resume] [--history]```
 
 Note: It is recommended to follow along the installation process in the BLFS book. ```blfs-pm``` is not perfect and I have not tested every BLFS package. There are still some issues with circular dependencies, and at the moment it is best to monitor everything to prevent problems. Additionally, the ```-b (build)``` option will prompt the user to run EVERY command provided for the specific package. Some commands can only be run if optional dependencies are installed (like Texlive, Docbook, etc.). Furthermore, some packages require further kernel configuration (and recompilation) as a prerequisite for installation.
 
@@ -55,12 +55,36 @@ Note: It is recommended to follow along the installation process in the BLFS boo
   -r, --recommended                 List/download recommended packages.
 
   -s PACKAGE, --search PACKAGE      Search for a given package.
-  --systemd                         Pass this flag if you built LFS with Systemd
+  --book-version VERSION            BLFS edition to use, e.g. 12.4, 12.4-systemd or svn.
+  --systemd                         Use the systemd edition of the book.
+  --refresh-book                    Download the package database of this edition again.
   --resume                          Resume the last interrupted build queue.
   --history                         Show recent build history and exit.
   ```
 
 ## Additional options:
+
+### Choosing a BLFS edition
+
+Package versions, dependencies and build commands differ between editions of
+the book, so `blfs-pm` keeps a separate database for each one. It picks the
+edition in this order:
+
+1. `--book-version`, e.g. `blfs-pm --book-version 12.4 -l Cups-2.4.12`.
+2. The release recorded in `/etc/lfs-release`, which the LFS book has you
+   create. `12.4-systemd` there selects the BLFS 12.4 systemd edition.
+3. BLFS 11.3.
+
+`--systemd` selects the systemd edition of whichever release was chosen. From
+13.0 on, BLFS is only released for systemd, so those releases always use it.
+`svn` is the development book.
+
+An edition that does not ship with `blfs-pm` is downloaded from
+linuxfromscratch.org the first time you use it, which takes a few minutes. The
+development book changes daily: `blfs-pm --book-version svn --refresh-book`
+fetches the current one. Releases from 10.0 on are supported.
+
+An interrupted build can only be resumed with the edition it was started with.
 
 ### State and cache locations
 
@@ -89,7 +113,6 @@ completed. `blfs-pm --history` shows recent build attempts and their outcome.
 Ahron Maslin (creator, maintainer, and designer), Josh W. (moral support), Dan the Man (Chief Psychologist)
 
 ## Todo
-- [ ] implement different db's for different LFS versions
 - [ ] add ```--info``` flag to display information about a package
 - [ ] query to install a package if only one search result was found
 

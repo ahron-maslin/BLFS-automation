@@ -5,33 +5,51 @@ import re
 import subprocess
 import json
 import logging
+import requests
 from termcolor import colored
 
 
-from .define import SYSTEMD_BASE_URL, DEFAULT_BASE_URL
 from .bootstrapper import bootstrap
 from . import paths
 
 
-def load_db(systemd=False):
+def load_db(book, refresh=False):
     """
-    Load the database file.
+    Load the package database of one book edition.
 
-    Parameters:
-        systemd (bool): A boolean indicating whether the database is for Systemd or not.
+    Seeds it from the copy shipped in the wheel when there is one, and scrapes
+    the online book otherwise.
+
+    Args:
+        book (Book): The edition to load.
+        refresh (bool): Scrape the online book again even if a database for
+            this edition already exists.
 
     Returns:
-        dict: A dictionary containing the loaded JSON data from the database file.
+        dict: The database, mapping package name to entry.
+
+    Raises:
+        SystemExit: If the book has to be scraped and cannot be.
     """
-    # Seeds from the read-only copy shipped in the wheel when present, so a
-    # fresh install does not re-scrape ~1600 book pages on first run.
-    db_path = paths.ensure_db()
-    if not os.path.exists(db_path):
-        logging.info('Downloading database, (this is a one time process)')
-        bootstrap(SYSTEMD_BASE_URL if systemd else DEFAULT_BASE_URL)
+    db_path = paths.ensure_db(book, seed=not refresh)
+    if refresh or not db_path.exists():
+        logging.info('Downloading the BLFS %s database from %s '
+                     '(this takes a few minutes)', book.name, book.url)
+        paths.ensure_writable(db_path.parent)
+        try:
+            bootstrap(book.url, db_path)
+        except requests.RequestException as exc:
+            response = getattr(exc, 'response', None)
+            if response is not None and response.status_code == 404:
+                raise SystemExit(
+                    f'BLFS {book.name} is not published at {book.url} - '
+                    f'choose another edition with --book-version.') from exc
+            raise SystemExit(
+                f'Could not download the BLFS {book.name} book: {exc}') from exc
     with open(db_path, 'r') as database:
         return json.load(database)
-        
+
+
 def load_installed_log():
     """
     Load the list of installed packages.

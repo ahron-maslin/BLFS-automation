@@ -5,6 +5,7 @@ import logging
 from .utils import load_db, load_installed_log, print_commands, print_deps
 from .commands import Commands
 from . import paths
+from .book import DEFAULT_BOOK, UnknownBookError, resolve
 from blfs_manager import __VERSION__, __PKGNAME__
 
 
@@ -35,17 +36,36 @@ def main():
     parser.add_argument('-r', '--recommended',
                         help='List/download recommended packages.\n', action='store_true')
     parser.add_argument('-s', '--search', help='Search for a given package. (Case insensitive)\n', metavar='PACKAGE')
-    parser.add_argument('--systemd', help='Pass this flag if you built LFS with Systemd', action='store_true')
+    parser.add_argument('--book-version', metavar='VERSION',
+                        help='BLFS edition to use, e.g. 12.4, 12.4-systemd or svn. Defaults to the one '
+                             f'matching /etc/lfs-release, or {DEFAULT_BOOK} if that is missing.\n')
+    parser.add_argument('--systemd', help='Use the systemd edition of the book.\n', action='store_true')
+    parser.add_argument('--refresh-book', action='store_true',
+                        help='Download the package database of this edition again.\n')
     parser.add_argument('--resume', help='Resume the last interrupted build queue.\n', action='store_true')
     parser.add_argument('--history', help='Show recent build history and exit.\n', action='store_true')
     parser.add_argument('-V', '--version', action='version',
                         version=f'{__PKGNAME__} {__VERSION__}')
     args = parser.parse_args()
 
-    db = load_db(args.systemd)
+    try:
+        book = resolve(args.book_version, args.systemd)
+    except UnknownBookError as exc:
+        parser.error(str(exc))
+
+    needs_db = any((args.all, args.build, args.commands, args.download,
+                    args.list, args.search, args.resume, args.refresh_book))
+    if not needs_db and not args.history:
+        parser.print_help()
+        return
+
+    db = {}
+    if needs_db:
+        logging.info(f'Using the BLFS {book.name} book')
+        db = load_db(book, refresh=args.refresh_book)
     installed = load_installed_log()
 
-    action = Commands(db, installed)
+    action = Commands(db, installed, book=book.name)
     signal.signal(signal.SIGINT, action.cleanup)
 
     try:
@@ -66,8 +86,6 @@ def main():
             action.build_pkg(args.build, args.force)
         elif args.search:
             action.search(args.search)
-        else:
-            parser.print_help()
     finally:
         # Persist progress even when a build aborts partway through.
         action.write_installed_log()
