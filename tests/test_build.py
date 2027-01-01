@@ -555,6 +555,16 @@ class TestBookEdition:
         assert paths.journal_path().read_bytes() == before
 
 
+def test_a_relative_cache_directory_works(tmp_path, out, answer, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(paths.CACHE_DIR_ENV, 'relative-cache')
+    db = {'pkg-1.0': package(paths.ensure_sources_dir(), 'pkg-1.0', [
+        'mkdir sub && cd sub', f'pwd > {out}/cwd'])}
+    build(db, 'pkg-1.0')
+    assert (out / 'cwd').read_text().strip() == \
+        str(tmp_path / 'relative-cache' / 'pkg-1.0' / 'sub')
+
+
 def test_recommended_dependencies_can_be_built(cache, out, answer):
     db = {
         'top-1.0': package(cache, 'top-1.0', ['true'],

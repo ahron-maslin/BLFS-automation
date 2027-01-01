@@ -3,6 +3,7 @@
 import io
 import stat
 import tarfile
+import threading
 import zipfile
 
 import pytest
@@ -180,3 +181,22 @@ class TestFileLock:
                     pass
         with file_lock(lock, blocking=False):
             pass
+
+    def test_a_blocking_lock_waits_for_the_holder(self, tmp_path):
+        """Downloads from two processes take turns on the partial file."""
+        lock = tmp_path / 'lock'
+        entered, order = threading.Event(), []
+
+        def wait_for_it():
+            entered.set()
+            with file_lock(lock):
+                order.append('waiter')
+
+        waiter = threading.Thread(target=wait_for_it)
+        with file_lock(lock):
+            waiter.start()
+            entered.wait(5)
+            waiter.join(0.1)
+            order.append('holder')
+        waiter.join(5)
+        assert order == ['holder', 'waiter']
